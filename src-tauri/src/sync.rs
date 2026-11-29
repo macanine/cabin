@@ -24,7 +24,7 @@ use agent_core::model::{AppEvent, SyncProject, SyncProjectInput, SyncState, Sync
 use agent_core::sync::archive::{ApplyChecks, ApplyReport};
 use agent_core::sync::plan::BaseRecord;
 use agent_core::sync::scan::{self, Entry};
-use agent_core::sync::{SyncMode, SyncRules};
+use agent_core::sync::{SyncMode, SyncRules, strip_verbatim_prefix};
 use agent_core::util::now_millis;
 
 use crate::host_permissions::check_folder;
@@ -33,7 +33,9 @@ mod cycle;
 mod pending;
 mod transport;
 use pending::{Destination, Pending};
-use transport::{pull_into, remote_apply, remote_scan, watch_guest};
+#[cfg(test)]
+use transport::remote_scan;
+use transport::{pull_into, remote_apply, remote_scan_rooted, watch_guest};
 
 #[cfg(any(windows, test))]
 mod windows_paths;
@@ -46,6 +48,10 @@ type Sink = Arc<dyn Fn(AppEvent) + Send + Sync>;
 const FULL_EVERY: Duration = Duration::from_secs(600);
 const RETRY_EVERY: Duration = Duration::from_secs(30);
 const KICK_QUEUE: usize = 16;
+
+fn canonical_host_path(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize().map(|path| strip_verbatim_prefix(&path))
+}
 
 fn project_requires_full_scan(project: &SyncProject) -> bool {
     cfg!(windows) && project.mode == SyncMode::TwoWay
@@ -499,11 +505,8 @@ impl SyncManager {
         watch: bool,
     ) -> Result<SyncView, String> {
         let _transition = self.transitions.locked();
-        let host = agent_core::sync::strip_verbatim_prefix(
-            &agent_core::sync::expand_home(input.host_path.trim())
-                .canonicalize()
-                .map_err(|e| format!("{}: {e}", input.host_path))?,
-        );
+        let host = canonical_host_path(&agent_core::sync::expand_home(input.host_path.trim()))
+            .map_err(|e| format!("{}: {e}", input.host_path))?;
         if !host.is_dir() || host.parent().is_none() {
             return Err("Choose a folder on this computer".into());
         }
@@ -516,15 +519,22 @@ impl SyncManager {
             let mut projects = self.projects.locked();
             // Compared by path component, so Windows backslashes and guest
             // slashes both work.
-            let nested =
-                |a: &str, b: &str| Path::new(a).starts_with(b) || Path::new(b).starts_with(a);
-            if let Some(other) = projects.iter().find(|p| nested(&p.host_path, &host)) {
+            let nested = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+            if let Some(other) = projects.iter().find(|p| {
+                nested(
+                    &strip_verbatim_prefix(Path::new(&p.host_path)),
+                    Path::new(&host),
+                )
+            }) {
                 return Err(format!(
                     "{host} overlaps the synced folder of “{}”",
                     other.name
                 ));
             }
-            if let Some(other) = projects.iter().find(|p| nested(&p.guest_path, &guest)) {
+            if let Some(other) = projects
+                .iter()
+                .find(|p| nested(Path::new(&p.guest_path), Path::new(&guest)))
+            {
                 return Err(format!(
                     "{guest} overlaps the machine folder of “{}”",
                     other.name
@@ -664,7 +674,7 @@ impl SyncManager {
                 Some(scope.as_slice())
             };
             let guest_entries =
-                remote_scan(&guest, &project.guest_path, &project.rules, scope_ref)?;
+                remote_scan_rooted(&guest, &project.guest_path, &project.rules, scope_ref, true)?;
             #[cfg(windows)]
             {
                 let ours = scan::scan_metadata(&host, &project.rules, None).map_err(err)?;
@@ -862,16 +872,29 @@ impl SyncManager {
 
     pub fn overlaps_host_path(&self, path: &Path) -> Result<bool, String> {
         self.require_registry()?;
-        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = canonical_host_path(path).unwrap_or_else(|_| strip_verbatim_prefix(path));
         Ok(self.projects.locked().iter().any(|project| {
-            let folder = Path::new(&project.host_path);
-            folder.starts_with(&path) || path.starts_with(folder)
+            let folder = strip_verbatim_prefix(Path::new(&project.host_path));
+            folder.starts_with(&path) || path.starts_with(&folder)
         }))
     }
 
     /// Hold the project registry and get exclusive access to every project
     /// before removing persisted sync state. An active transfer can finish
     /// and the user can retry the reset without racing that transfer.
+    /// Every synced Mac folder, resolved now, for erase to protect.
+    pub fn shared_host_paths(&self) -> Vec<PathBuf> {
+        self.projects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|project| {
+                let path = strip_verbatim_prefix(Path::new(&project.host_path));
+                canonical_host_path(&path).unwrap_or(path)
+            })
+            .collect()
+    }
+
     pub fn reset_storage<T>(
         &self,
         erase: impl FnOnce() -> vm_core::Result<T>,
@@ -883,10 +906,17 @@ impl SyncManager {
             return vm_core::message("Exit the Cabin CLI session before erasing the machine.");
         }
         let mut projects = self.projects.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(data) = self.dir.parent().and_then(|path| path.canonicalize().ok())
-            && let Some(project) = projects
-                .iter()
-                .find(|project| Path::new(&project.host_path).starts_with(&data))
+        if let Some(data) = self
+            .dir
+            .parent()
+            .and_then(|path| canonical_host_path(path).ok())
+            && let Some(project) = projects.iter().find(|project| {
+                // Resolve the folder again now: it may have moved or become a
+                // symlink into app data since it was added.
+                let saved = strip_verbatim_prefix(Path::new(&project.host_path));
+                saved.starts_with(&data)
+                    || canonical_host_path(&saved).is_ok_and(|now| now.starts_with(&data))
+            })
         {
             return vm_core::message(format!(
                 "The synced Mac folder {} is inside the app data directory. Move it out before erasing the machine.",

@@ -1,8 +1,7 @@
 import { Button } from "@mantine/core";
 import type { ReactNode } from "react";
-import { Section, StateIcon, type StateTone } from "../../components/common";
+import { Section, SettingStatus, type StateTone } from "../../components/common";
 import { formatBytes, formatDuration, formatInteger, formatMs, formatPercent, formatRate } from "../../lib/format";
-import { selectNetworkSummary } from "../../lib/networkSummary";
 import { formatDateTime, formatGuestDateTime } from "../../lib/time";
 import type { DeviceDetails, DeviceReportState, MachineDetails } from "../../services/ipc/generated/common";
 import type { GuestMachineObservation, MachineStatus } from "../../services/ipc/generated/core";
@@ -74,7 +73,7 @@ function DeviceProfile({ device }: { device: DeviceDetails | null }) {
     severity === "error" ? "bad" : severity === "warning" || severity === "unverified" ? "warn" : "ok";
   return (
     <Section title="Device profile">
-      <div className="row machine-device-state"><StateIcon tone={tone} /><strong>{label}</strong></div>
+      <div className="row machine-device-state"><strong>{label}</strong>{tone !== "ok" && <SettingStatus tone={tone === "bad" ? "bad" : "warn"}>Needs review</SettingStatus>}</div>
       <Facts rows={[
         ["Profile", device.preset], ["Profile CPU", device.cpu], ["Storage controller", device.storage],
         ["Network adapter", device.nic], ["Hardware phase", device.runtime ? "Runtime" : "Installation"],
@@ -89,8 +88,7 @@ function DeviceProfile({ device }: { device: DeviceDetails | null }) {
           <summary>{name} <span className="faint">{formatInteger(count)} {type}{count === 1 ? "" : "s"}</span></summary>
           <ul className="machine-findings">
             {findings.map((finding) => <li key={finding.id}>
-              <StateIcon tone={findingTone(finding.severity)} size={14} />
-              <span>{finding.title}{finding.residual && <span className="muted"> · Known platform trait</span>}</span>
+              <span>{findingTone(finding.severity) !== "ok" && <SettingStatus tone={findingTone(finding.severity) === "bad" ? "bad" : "warn"}>{finding.severity === "error" ? "Error · " : finding.severity === "unverified" ? "Unverified · " : "Warning · "}</SettingStatus>}{finding.title}{finding.residual && <span className="muted"> · Known platform trait</span>}</span>
             </li>)}
           </ul>
         </details>;
@@ -102,7 +100,6 @@ function DeviceProfile({ device }: { device: DeviceDetails | null }) {
 export function MachineDetailsPanel({ machine, details, observation }: {
   machine: MachineStatus; details: MachineDetails; observation: GuestMachineObservation | null;
 }) {
-  const summary = useApp(selectNetworkSummary);
   const network = useApp((state) => state.networkLoaded ? state.network : null);
   const nodes = useApp((state) => state.proxy.nodes);
   const environment = useApp((state) => machine.connection === "connected" ? state.environment : null);
@@ -125,7 +122,7 @@ export function MachineDetailsPanel({ machine, details, observation }: {
             ["QEMU started", date(details.startedAt)],
           ]} />
         </Section>
-        <Section title="Network and region" hint={`${summary.title} · ${summary.detail}`}>
+        <Section title="Network and region">
           <Facts rows={[
             ["VM network mode", details.networkMode], ["SSH endpoint", mono(details.sshEndpoint)], ["MAC address", mono(details.mac)],
             ["Route", routeText], ["Mac network interface", route ? route.bindInterface ?? "System network" : null],

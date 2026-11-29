@@ -72,6 +72,8 @@ struct State {
     first_token: Option<Instant>,
     last_token: Option<Instant>,
     cost_at_turn_start: Option<u64>,
+    /// A provider notice ended this turn as failed.
+    turn_failed: bool,
 }
 
 pub struct View {
@@ -488,6 +490,25 @@ impl View {
     }
 
     pub fn update(&self, ctx: &ChatContext, params: &Value) {
+        let at = crate::util::now_millis();
+        match self.dialect.rewrite_update(&params["update"], at) {
+            Some(updates) => {
+                for update in updates {
+                    let mut params = params.clone();
+                    params["update"] = update;
+                    self.update_one(ctx, &params);
+                }
+            }
+            None => self.update_one(ctx, params),
+        }
+    }
+
+    /// The provider failure a reply notice reported during this turn.
+    pub fn take_turn_failure(&self) -> bool {
+        std::mem::take(&mut self.state().turn_failed)
+    }
+
+    fn update_one(&self, ctx: &ChatContext, params: &Value) {
         let update = &params["update"];
         let kind = update["sessionUpdate"].as_str().unwrap_or_default();
         if self.state().replaying
@@ -533,6 +554,10 @@ impl View {
                     .as_array()
                     .into_iter()
                     .flatten()
+                    .filter(|command| {
+                        let name = command["name"].as_str().unwrap_or_default().trim_start_matches('/');
+                        !self.dialect.withheld_commands().contains(&name)
+                    })
                     .filter_map(|command| {
                         Some(ChatCommand {
                             name: command["name"]
@@ -632,6 +657,14 @@ impl View {
                 };
                 if update["severity"] == "warning" {
                     item.title = "Warning".into();
+                }
+                if update.pointer("/_meta/cabin~1turnFailure").is_some() {
+                    self.state().turn_failed = true;
+                    item.title = if update.pointer("/_meta/cabin~1turnFailure/usageLimit") == Some(&json!(true)) {
+                        "Usage limit reached".into()
+                    } else {
+                        "Turn failed".into()
+                    };
                 }
                 let scope = self.scope_of(ctx, params, update);
                 self.write(ctx, &scope, item);
@@ -1993,6 +2026,66 @@ mod tests {
             }
         }
         (ctx, view)
+    }
+
+    fn agent_view(agent: crate::model::AgentKind) -> (Arc<ChatContext>, View) {
+        let ctx = context();
+        let view = View::with_dialect(
+            Path::new("/workspace"),
+            crate::agent_runtime::acp::dialect::for_agent(agent),
+        );
+        view.set_session("root");
+        (ctx, view)
+    }
+
+    fn send(view: &View, ctx: &ChatContext, update: Value) {
+        view.update(ctx, &json!({"sessionId": "root", "update": update}));
+    }
+
+    #[test]
+    fn an_antigravity_quota_notice_fails_the_turn_instead_of_becoming_a_reply() {
+        let (ctx, view) = agent_view(crate::model::AgentKind::Antigravity);
+        view.begin_turn(&ctx);
+        send(&view, &ctx, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
+            "text": "\n\u{26a0} Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h30m0s.\n"}}));
+        send(&view, &ctx, json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
+            "text": "\u{26a0} Model produced invalid output."}}));
+        assert!(view.take_turn_failure(), "the notice fails the turn");
+        assert!(!view.take_turn_failure(), "the failure is read once");
+        let items = ctx.store.chat_items("s1").unwrap();
+        assert!(items.iter().all(|item| item.kind != ChatItemKind::AssistantMessage), "{items:?}");
+        let limit = items.iter().find(|item| item.title == "Usage limit reached").expect("limit card");
+        assert!(limit.text.contains("Individual quota reached") && limit.text.contains("Resets at"), "{}", limit.text);
+        assert!(items.iter().any(|item| item.title == "Warning" && item.text.contains("Model produced invalid output")));
+    }
+
+    #[test]
+    fn antigravity_withholds_logout_and_normalizes_command_tools() {
+        let (ctx, view) = agent_view(crate::model::AgentKind::Antigravity);
+        send(&view, &ctx, json!({"sessionUpdate": "available_commands_update", "availableCommands": [
+            {"name": "logout", "description": "Sign out"}, {"name": "compact", "description": "Compact"}]}));
+        let names: Vec<String> = view.controls().commands.into_iter().map(|command| command.name).collect();
+        assert_eq!(names, ["compact"]);
+        view.begin_turn(&ctx);
+        send(&view, &ctx, json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "execute",
+            "title": "ls", "status": "completed", "rawInput": {"CommandLine": "ls -la", "Cwd": "/workspace"},
+            "rawOutput": {"combinedOutput": "total 0", "exit_code": 0}}));
+        let items = ctx.store.chat_items("s1").unwrap();
+        let tool = items.iter().find(|item| item.id == "acp-tool:t1").expect("tool card");
+        assert!(serde_json::to_string(tool).unwrap().contains("total 0"), "{tool:?}");
+    }
+
+    #[test]
+    fn an_opencode_compaction_marker_shows_as_compaction() {
+        let (ctx, view) = agent_view(crate::model::AgentKind::Opencode);
+        send(&view, &ctx, json!({"sessionUpdate": "session_info_update", "_meta": {"opencode/compaction":
+            {"status": "started", "messageId": "m1", "reason": "manual"}}}));
+        send(&view, &ctx, json!({"sessionUpdate": "session_info_update", "_meta": {"opencode/compaction":
+            {"status": "completed", "messageId": "m1", "reason": "manual"}}}));
+        let items = ctx.store.chat_items("s1").unwrap();
+        let card = items.iter().find(|item| item.id == "acp-compaction:m1").expect("compaction");
+        assert_eq!(card.status, ChatItemStatus::Completed);
+        assert_eq!(items.iter().filter(|item| item.id.starts_with("acp-compaction:")).count(), 1);
     }
 
     fn task_state(ctx: &ChatContext, child_suffix: &str) -> SubagentState {

@@ -5,6 +5,7 @@ export const settingsEn = {
   "settings.tab.remote": "Remote",
   "settings.tab.cli": "Host CLI",
   "settings.tab.tools": "Tools",
+  "settings.tab.ports": "Ports",
   "settings.tab.machine": "Machine",
   "settings.tab.storage": "Storage",
   "settings.tab.permissions": "Folder permissions",

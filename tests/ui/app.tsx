@@ -66,6 +66,24 @@ const replies: Record<string, (params: Record<string, unknown>) => unknown> = {
   machine_checks: () => ({ host: { platform: "macos", memoryMb: 16384, cpus: 8, username: "dev", deviceProfileSupported: true, maxDiskGb: 120 }, items: [] }),
   machine_plan: () => ({ os: "ubuntu-24.04", osName: "Ubuntu 24.04 LTS", osChoices: [], username: "dev", hostname: "dev-vm" }),
   machine_test_mirrors: () => [],
+  ports_list: () => [
+    { id: "f1", direction: "local", guestPort: 3000, hostPort: 3001, label: null, state: "active", address: "127.0.0.1:3001",
+      conflict: "127.0.0.1:3000 is in use on this computer, so it listens on 3001", error: null, retryAt: null },
+    { id: "f2", direction: "reverse", guestPort: 5432, hostPort: 5432, label: null, state: "failed", address: null,
+      conflict: null, error: "remote port forwarding failed for listen port 5432", retryAt: null },
+  ],
+  ports_discover: () => [
+    { port: 3000, address: "127.0.0.1", process: "node", forwardId: "f1" },
+    { port: 8080, address: "::", process: "java", forwardId: null },
+  ],
+  host_cli_status: () => ({
+    supported: true, brokerRunning: true, launcherState: "installed", launcherPath: "/Users/dev/.local/bin/cabin",
+    launcherDir: "/Users/dev/.local/bin", launcherDetail: null, inPath: false, shellName: "zsh",
+    pathSnippet: 'export PATH="$HOME/.local/bin:$PATH"', channelState: "needsRestart", activeProjectId: null,
+    config: { enabled: true, autoBindPrompt: true, forwardTerminalEnv: true, allowShell: true, launcherDir: null },
+    bindings: [{ id: "b1", name: "cabin", hostPath: "/Users/dev/Projects/cabin", guestPath: "/home/dev/projects/cabin",
+      mode: "twoWay", activeSession: false, conflicts: 2 }],
+  }),
 };
 Object.assign(window, {
   __TAURI_INTERNALS__: {

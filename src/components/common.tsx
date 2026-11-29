@@ -154,6 +154,15 @@ export function SettingRow({ label, hint, children }: { label: ReactNode; hint?:
   );
 }
 
+/**
+ * Short status text beside a setting. Use it only where the state changes
+ * what the user can do; `warn` marks something that needs them.
+ */
+export function SettingStatus({ tone = "muted", children }: { tone?: "muted" | "warn" | "bad"; children: ReactNode }) {
+  const color = tone === "warn" ? "text-warn" : tone === "bad" ? "text-bad" : "text-muted";
+  return <span className={`min-w-0 max-w-full text-xs [overflow-wrap:anywhere] ${color}`}>{children}</span>;
+}
+
 /** Round icon action (send, stop, start, continue): one shape everywhere. */
 export function CircleButton({ label, onClick, children, primary, loading, disabled, className = "" }: {
   label: string;

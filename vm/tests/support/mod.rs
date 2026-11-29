@@ -56,3 +56,27 @@ pub fn install_guest_helper(ssh: &mut Command, binary: &Path) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// The guest daemon under test (`CABIN_TEST_AGENTD`). When
+/// `CABIN_TEST_REVISION` names a commit, the binary must have been built from
+/// it (`scripts/build-agentd.mjs` embeds `cabin-revision:<sha>`), so a live
+/// run never exercises a daemon left behind by another revision.
+#[allow(dead_code)] // Not every live suite deploys the daemon.
+pub fn agentd_under_test() -> PathBuf {
+    let path = PathBuf::from(std::env::var_os("CABIN_TEST_AGENTD").expect("set CABIN_TEST_AGENTD"));
+    if let Some(revision) = std::env::var("CABIN_TEST_REVISION")
+        .ok()
+        .filter(|r| !r.is_empty())
+    {
+        let bytes = std::fs::read(&path).expect("read CABIN_TEST_AGENTD");
+        let mark = format!("cabin-revision:{revision}");
+        assert!(
+            bytes
+                .windows(mark.len())
+                .any(|window| window == mark.as_bytes()),
+            "{} was not built from {revision}; run node scripts/build-agentd.mjs",
+            path.display()
+        );
+    }
+    path
+}

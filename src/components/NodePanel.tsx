@@ -1,12 +1,11 @@
 import { useAutoRefresh } from "../lib/useAutoRefresh";
-import { Button, Loader, Menu } from "@mantine/core";
-import { IconBrandNodejs, IconDots, IconPlus } from "@tabler/icons-react";
+import { Button, Menu } from "@mantine/core";
 import { useCallback, useEffect, useState } from "react";
 import type { NodeSource, NodeState } from "../services/ipc/generated/core";
 import { nodeIpc } from "../services/ipc/node";
 import { runOperation } from "../lib/operations";
 import { majorOf } from "../lib/nodeVersions";
-import { SettingRow } from "./common";
+import { SettingRow, SettingStatus } from "./common";
 import { NodeVersionWizard } from "./NodeVersionWizard";
 
 const SOURCE_LABEL: Record<NodeSource, string> = {
@@ -53,21 +52,21 @@ export function NodePanel({ openSignal, onChanged }: { openSignal: number; onCha
   return (
     <>
       <SettingRow
-        label={state == null ? <span className="inline-flex items-center gap-2 text-muted"><Loader size="xs" /> Reading Node.js…</span>
-          : <span className="inline-flex flex-wrap items-center gap-2">
-            <IconBrandNodejs size={18} color={active && !tooOld ? "var(--ok)" : "var(--warn)"} />
-            {active ? <>Node.js {active.version}{active.npm && <span className="text-muted">npm {active.npm}</span>}
-              <span className={`pill ${tooOld ? "warn" : active.source === "managed" ? "ok" : ""}`}>{tooOld ? "End-of-life" : SOURCE_LABEL[active.source]}</span>
+        label={state == null ? <span className="text-muted">Reading Node.js…</span>
+          : <span className="inline-flex flex-wrap items-baseline gap-2">
+            {active ? <>Node.js {active.version}{active.npm && <span className="text-xs font-normal text-muted">npm {active.npm} · {SOURCE_LABEL[active.source]}</span>}
             </> : "No Node.js on PATH"}
           </span>}
         hint={active ? <span className="mono">{active.path}</span> : "Some agent CLIs require Node.js. Official builds are installed into /opt/node."}
       >
-        <Button size="xs" variant={active && !tooOld ? "default" : "filled"} leftSection={<IconPlus size={14} />} onClick={() => setWizard(true)} disabled={state == null}>
+        {tooOld && <SettingStatus tone="warn">End-of-life</SettingStatus>}
+        <Button size="xs" variant={active && !tooOld ? "default" : "filled"} onClick={() => setWizard(true)} disabled={state == null}>
           {active && !tooOld ? "Install or switch…" : `Install Node.js ${state?.recommendedMajor ?? ""} LTS…`}
         </Button>
       </SettingRow>
       {state?.installed.map((item) => (
-        <SettingRow key={item.version} label={<span className="inline-flex items-center gap-2"><span className="mono">{item.version}</span>{item.current && <span className="pill ok">Default</span>}</span>}>
+        <SettingRow key={item.version} label={<span className="mono">{item.version}</span>}>
+          {item.current && <SettingStatus>Default</SettingStatus>}
           {!item.current ? (
             <span className="flex items-center gap-1">
               <Button
@@ -82,7 +81,7 @@ export function NodePanel({ openSignal, onChanged }: { openSignal: number; onCha
               <Menu position="bottom-end" withinPortal>
                 <Menu.Target>
                   <Button size="xs" variant="subtle" color="gray" aria-label={`More for ${item.version}`} disabled={busy != null}>
-                    <IconDots size={14} />
+                    More
                   </Button>
                 </Menu.Target>
                 <Menu.Dropdown>

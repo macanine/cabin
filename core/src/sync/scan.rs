@@ -89,31 +89,8 @@ fn scan_tree(
             "sync root is not a folder",
         ));
     }
-    let mut overrides = OverrideBuilder::new(root);
-    let mut add = |glob: String| {
-        overrides
-            .add(&glob)
-            .map(|_| ())
-            .map_err(std::io::Error::other)
-    };
-    for pattern in ignored_patterns() {
-        add(format!("!{pattern}"))?;
-    }
-    for pattern in rules
-        .ignore
-        .iter()
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty() && !p.starts_with('#'))
-    {
-        add(format!("!{pattern}"))?;
-    }
+    let overrides = rule_overrides(root, rules)?;
     let excluded = rules.excluded.clone();
-    // `.git` is only part of a regular scan when it is synced like the rest.
-    if rules.git != super::GitHandling::Sync {
-        add("!/.git".into())?;
-        add("!/.git/**".into())?;
-    }
-    let overrides = overrides.build().map_err(std::io::Error::other)?;
 
     let scope_owned: Option<Vec<String>> = scope.map(|dirs| dirs.to_vec());
     let root_owned = root.to_path_buf();
@@ -175,6 +152,84 @@ fn scan_tree(
     }
     entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(entries)
+}
+
+/// The ignore globs every scan applies (Cabin's own, the project's, `.git`).
+fn rule_overrides(root: &Path, rules: &SyncRules) -> io::Result<ignore::overrides::Override> {
+    let mut overrides = OverrideBuilder::new(root);
+    let mut add = |glob: String| {
+        overrides
+            .add(&glob)
+            .map(|_| ())
+            .map_err(std::io::Error::other)
+    };
+    for pattern in ignored_patterns() {
+        add(format!("!{pattern}"))?;
+    }
+    for pattern in rules
+        .ignore
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty() && !p.starts_with('#'))
+    {
+        add(format!("!{pattern}"))?;
+    }
+    // `.git` is only part of a regular scan when it is synced like the rest.
+    if rules.git != super::GitHandling::Sync {
+        add("!/.git".into())?;
+        add("!/.git/**".into())?;
+    }
+    overrides.build().map_err(std::io::Error::other)
+}
+
+/// Whether this side's rules leave `rel` out: the project's patterns and
+/// exclusions, and this side's own `.cabinignore` and `.gitignore` files on
+/// the way to it. Incoming changes are checked against the receiving side,
+/// so a file the Mac excludes is never written there, whatever the machine's
+/// copies of those files say.
+pub fn excluded_here(root: &Path, rules: &SyncRules, rel: &str, is_dir: bool) -> io::Result<bool> {
+    use ignore::Match;
+    use ignore::gitignore::GitignoreBuilder;
+    if is_excluded(&rules.excluded, rel) {
+        return Ok(true);
+    }
+    let overrides = rule_overrides(root, rules)?;
+    let parts: Vec<&str> = rel.split('/').filter(|part| !part.is_empty()).collect();
+    for depth in 1..=parts.len() {
+        let prefix = parts[..depth].join("/");
+        let dir = depth < parts.len() || is_dir;
+        if is_excluded(&rules.excluded, &prefix)
+            || matches!(overrides.matched(&prefix, dir), Match::Ignore(_))
+        {
+            return Ok(true);
+        }
+    }
+    let target = root.join(parts.join("/"));
+    let mut names = vec![IGNORE_FILE];
+    if rules.gitignore {
+        names.push(".gitignore");
+    }
+    // The deepest ignore file that decides wins, `.cabinignore` first.
+    for depth in (0..parts.len()).rev() {
+        let dir = root.join(parts[..depth].join("/"));
+        for name in &names {
+            let file = dir.join(name);
+            if !file.is_file() {
+                continue;
+            }
+            let mut builder = GitignoreBuilder::new(&dir);
+            if let Some(error) = builder.add(&file) {
+                return Err(io::Error::other(error));
+            }
+            let matcher = builder.build().map_err(io::Error::other)?;
+            match matcher.matched_path_or_any_parents(&target, is_dir) {
+                Match::Ignore(_) => return Ok(true),
+                Match::Whitelist(_) => return Ok(false),
+                Match::None => {}
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// One path's entry as it is now, or `None` when it does not exist.
@@ -863,5 +918,39 @@ mod tests {
             ..SyncRules::default()
         };
         assert_eq!(paths(&scan(dir.path(), &rules, None).unwrap()), ["a"]);
+    }
+}
+
+#[cfg(test)]
+mod excluded_here_tests {
+    use super::*;
+
+    #[test]
+    fn this_sides_rules_and_ignore_files_decide() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::write(root.join(".gitignore"), "*.log\nbuild/\n").unwrap();
+        fs::write(root.join("a/.cabinignore"), "secret.env\n!keep.log\n").unwrap();
+        let rules = SyncRules {
+            gitignore: true,
+            ignore: vec!["tmp/**".into()],
+            ..SyncRules::default()
+        };
+        let excluded = |rel: &str| excluded_here(root, &rules, rel, false).unwrap();
+        assert!(excluded("x.log"));
+        assert!(
+            excluded("build/out.js"),
+            "a parent directory's rule covers the child"
+        );
+        assert!(excluded("a/b/secret.env"));
+        assert!(!excluded("a/keep.log"), "a deeper whitelist wins");
+        assert!(excluded("tmp/cache"));
+        assert!(!excluded("src/main.rs"));
+        let none = SyncRules {
+            gitignore: false,
+            ..SyncRules::default()
+        };
+        assert!(!excluded_here(root, &none, "x.log", false).unwrap());
     }
 }

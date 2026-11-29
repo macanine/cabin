@@ -596,7 +596,8 @@ impl App {
             env.push(("PATH".into(), self.ctx.paths.child_path()));
             env.extend(adapter.launch_env());
             Ok(LaunchSpec {
-                argv,
+                // Agent CLI terminals cannot use sudo; plain shells can.
+                argv: crate::agent_runtime::confine::no_new_privileges_argv(argv),
                 cwd: PathBuf::from(&workspace.path),
                 env,
                 cols,

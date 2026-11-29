@@ -204,6 +204,17 @@ pub struct CodexQuota {
     #[cfg_attr(test, ts(type = "number"))]
     pub refreshed_at: i64,
     pub error: Option<String>,
+    /// The saved account this reading belongs to (verified when it was kept).
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// Unix ms when the windows shown were read; older than `refreshedAt`
+    /// when the last read failed and the last good reading is kept.
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "number | null"))]
+    pub observed_at: Option<i64>,
+    /// The windows are the last good reading; the latest read failed.
+    #[serde(default)]
+    pub stale: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +224,11 @@ pub struct CodexAccounts {
     pub accounts: Vec<CodexAccount>,
     pub active_account_id: Option<String>,
     pub quota: Option<CodexQuota>,
+    /// Changes whenever the active identity does; a response with an older
+    /// generation than one already shown is superseded.
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "number"))]
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

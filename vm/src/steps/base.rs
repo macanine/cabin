@@ -178,6 +178,25 @@ impl StepContext {
         self.track(path, "file", true)
     }
 
+    /// Track a file by the bytes that will be published at `path`.
+    pub fn track_bytes(&mut self, path: &Path, bytes: &[u8]) -> Artifact {
+        let artifact = Artifact {
+            path: path.display().to_string(),
+            kind: "file".to_string(),
+            sha256: Some(crate::util::sha256_bytes(bytes)),
+            size: Some(bytes.len() as u64),
+        };
+        match self
+            .artifacts
+            .iter_mut()
+            .find(|item| item.path == artifact.path)
+        {
+            Some(existing) => *existing = artifact.clone(),
+            None => self.artifacts.push(artifact.clone()),
+        }
+        artifact
+    }
+
     pub fn set_meta(&mut self, key: &str, value: Value) {
         self.meta.insert(key.to_string(), value);
     }
@@ -380,6 +399,19 @@ pub trait Step {
         status: &str,
         error: Option<&str>,
     ) -> Result<Value> {
+        let state = self.applied_state(cfg, ctx, status, error);
+        save_state(&cfg.home, &self.scope_for(cfg), self.id(), &state)?;
+        Ok(state)
+    }
+
+    /// The record `save_applied` writes, without writing it.
+    fn applied_state(
+        &self,
+        cfg: &Config,
+        ctx: &StepContext,
+        status: &str,
+        error: Option<&str>,
+    ) -> Value {
         let artifacts: Vec<Value> = ctx.artifacts.iter().map(Artifact::as_value).collect();
         let mut state = Map::new();
         state.insert("step".to_string(), json!(self.id()));
@@ -416,9 +448,7 @@ pub trait Step {
             state.insert("error".to_string(), json!(error));
             state.insert("failed_at".to_string(), json!(now_millis()));
         }
-        let state = Value::Object(state);
-        save_state(&cfg.home, &self.scope_for(cfg), self.id(), &state)?;
-        Ok(state)
+        Value::Object(state)
     }
 
     fn mark_rolled_back(

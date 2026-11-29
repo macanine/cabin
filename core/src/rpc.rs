@@ -824,6 +824,9 @@ pub fn handle_line(app: &App, line: &str) -> Option<Value> {
     #[derive(Deserialize)]
     struct Request {
         id: Value,
+        /// The host's correlation id; guest events for this request carry it.
+        #[serde(default)]
+        cid: Option<String>,
         method: String,
         #[serde(default)]
         params: Value,
@@ -842,9 +845,21 @@ pub fn handle_line(app: &App, line: &str) -> Option<Value> {
     } else {
         request.params
     };
-    Some(match dispatch(app, &request.method, params) {
+    let cid = request
+        .cid
+        .unwrap_or_else(cabin_diagnostics::new_correlation_id);
+    let result = cabin_diagnostics::with_correlation(&cid, || dispatch(app, &request.method, params));
+    Some(match result {
         Ok(result) => json!({ "id": request.id, "result": result }),
-        Err(error) => json!({ "id": request.id, "error": error_value(&error) }),
+        Err(error) => {
+            cabin_diagnostics::event(
+                cabin_diagnostics::Level::Warn,
+                "rpc",
+                "request_failed",
+                format_args!("{} failed: {}", request.method, error.code()),
+            );
+            json!({ "id": request.id, "error": error_value(&error) })
+        }
     })
 }
 

@@ -1424,8 +1424,15 @@ impl Runner {
             ("127.0.0.1".to_string(), cfg.ssh_connect_port())
         };
         Ok(format!(
-            "ssh -i {} -p {port} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null {}@{host}",
+            "ssh -i {} -p {port} -o HostKeyAlias={} -o UserKnownHostsFile={} -o StrictHostKeyChecking={} {}@{host}",
             cfg.ssh_key_path().display(),
+            cfg.host_key_alias(),
+            cfg.known_hosts_path().display(),
+            if cfg.known_hosts_path().is_file() {
+                "yes"
+            } else {
+                "accept-new"
+            },
             cfg.current_username()
         ))
     }

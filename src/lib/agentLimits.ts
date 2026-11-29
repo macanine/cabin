@@ -9,6 +9,10 @@ export interface LimitWindow {
   resetsAt: number | null;
   windowMinutes?: number | null;
   resetText?: string | null;
+  /** Unix ms when this reading was taken, when known. */
+  observedAt?: number | null;
+  /** The last good reading, kept while the latest read failed. */
+  stale?: boolean;
 }
 
 export type WindowTier = "5h" | "7d" | "other";

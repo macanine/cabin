@@ -1,6 +1,5 @@
 import { useAutoRefresh } from "../../lib/useAutoRefresh";
 import { Button, Progress } from "@mantine/core";
-import { IconTrash } from "@tabler/icons-react";
 import { useEffect, useRef, useState } from "react";
 import { Section } from "../../components/common";
 import { formatBytes } from "../../lib/format";
@@ -147,7 +146,7 @@ export function StorageSettings() {
               </div>
               <div className="storage-clean-action">
                 <span>{bytes ? t("storage.toClean", { size: formatBytes(bytes) }) : t("storage.nothingToClean")}</span>
-                <Button variant="default" size="compact-sm" leftSection={<IconTrash size={14} />}
+                <Button variant="default" size="compact-sm"
                   aria-label={target === "downloads" ? t("storage.downloadCache") : t("storage.oldLogs")}
                   loading={cleaning === target} disabled={bytes === 0 || busy || blocked != null || loading || cleaning != null}
                   onClick={() => void clean(target, bytes)}>{t("common.cleanUp")}</Button>

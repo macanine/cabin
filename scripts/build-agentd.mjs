@@ -39,6 +39,15 @@ function pickTarget(argv, env) {
     : GUEST.x86_64;
 }
 
+/** `cabin-revision:<sha>[-dirty]`, embedded in cabind for live tests to check. */
+function revisionMark() {
+  const git = (args) => spawnSync("git", args, { cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8" });
+  const head = git(["rev-parse", "HEAD"]);
+  if (head.status !== 0) return "cabin-revision:unknown";
+  const dirty = git(["status", "--porcelain", "--untracked-files=no"]).stdout.trim() !== "";
+  return `cabin-revision:${head.stdout.trim()}${dirty ? "-dirty" : ""}`;
+}
+
 const target = pickTarget(process.argv.slice(2), process.env);
 // CI builds the guest daemon once on Linux and drops it at the Cargo output
 // path. CABIN_PREBUILT_CABIND=1 then skips the rebuild for a nonempty file.
@@ -63,7 +72,7 @@ const argv = zigbuild
 const result = spawnSync("cargo", argv, {
   stdio: "inherit",
   cwd: new URL("../core", import.meta.url),
-  env: { ...process.env, CARGO_TARGET_DIR: fileURLToPath(new URL("../core/target", import.meta.url)) },
+  env: { ...process.env, CARGO_TARGET_DIR: fileURLToPath(new URL("../core/target", import.meta.url)), CABIN_BUILD_REVISION: revisionMark() },
   shell: process.platform === "win32",
 });
 process.exit(result.status ?? 1);

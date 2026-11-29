@@ -194,6 +194,31 @@ fn validate_ssh_public_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Give cloud-init the guest's host key, so the Mac knows it before the
+/// first connection.
+pub fn pin_host_key(user_data: &mut Value, private: &str, public: &str) -> Result<()> {
+    let public = public.trim();
+    if !public.starts_with("ssh-ed25519 ") || !private.contains("PRIVATE KEY") {
+        return crate::util::message("The generated SSH host key is not an ed25519 key");
+    }
+    user_data["ssh_keys"] = json!({
+        "ed25519_private": private,
+        "ed25519_public": public,
+    });
+    user_data["ssh_genkeytypes"] = json!([]);
+    user_data["ssh_deletekeys"] = json!(true);
+    Ok(())
+}
+
+/// The pinned entry: `<alias> ssh-ed25519 <key>`.
+pub fn known_hosts_line(alias: &str, public: &str) -> Result<String> {
+    let mut parts = public.split_whitespace();
+    match (parts.next(), parts.next()) {
+        (Some(kind @ "ssh-ed25519"), Some(key)) => Ok(format!("{alias} {kind} {key}\n")),
+        _ => crate::util::message("The generated SSH host key is not an ed25519 key"),
+    }
+}
+
 pub fn build_user_data(
     cfg: &crate::config::Config,
     password_hash: &str,
@@ -641,11 +666,39 @@ impl Step for SeedStep {
                         "could not read the generated SSH public key: {error}"
                     ))
                 })?;
-            let user_data = build_user_data(
+            let mut user_data = build_user_data(
                 &cfg,
                 &password_hash,
                 ssh_pubkey.trim_end_matches(['\r', '\n']),
             )?;
+            ctx.log("generating the guest's pinned SSH host key");
+            ctx.run(
+                &crate::platform::resolve_ssh_argv(vec![
+                    "ssh-keygen".to_string(),
+                    "-q".to_string(),
+                    "-t".to_string(),
+                    "ed25519".to_string(),
+                    "-N".to_string(),
+                    "".to_string(),
+                    "-C".to_string(),
+                    cfg.host_key_alias(),
+                    "-f".to_string(),
+                    stage.join("host_ed25519").display().to_string(),
+                ]),
+                std::time::Duration::from_secs(60),
+                true,
+            )?;
+            let host_private = std::fs::read_to_string(stage.join("host_ed25519"))?;
+            let host_public = std::fs::read_to_string(stage.join("host_ed25519.pub"))?;
+            pin_host_key(&mut user_data, &host_private, &host_public)?;
+            atomic_write_text(
+                &stage.join("known_hosts"),
+                &known_hosts_line(&cfg.host_key_alias(), &host_public)?,
+                0o600,
+            )?;
+            for name in ["host_ed25519", "host_ed25519.pub"] {
+                let _ = std::fs::remove_file(stage.join(name));
+            }
             let user_data_text = format!(
                 "#cloud-config\n{}\n",
                 crate::py_json::dumps_pretty_with(&user_data, true)
@@ -736,6 +789,7 @@ impl Step for SeedStep {
                 ("network-config", cfg.network_config_path()),
                 ("id_ed25519", cfg.ssh_key_path()),
                 ("id_ed25519.pub", cfg.ssh_pub_path()),
+                ("known_hosts", cfg.known_hosts_path()),
                 ("credentials.json", cfg.credentials_path()),
             ];
             for (name, target) in moves {
@@ -1100,5 +1154,26 @@ printf 'purge %s\n' "$2" >> "$KERNEL_TEST_LOG"
         let (success, calls) = exercise_kernel_switch("installed", false, "linux-virtual");
         assert!(!success);
         assert!(!calls.contains("purge linux-image-virtual"), "{calls}");
+    }
+}
+
+#[cfg(test)]
+mod host_key_tests {
+    use super::*;
+
+    #[test]
+    fn the_host_key_is_seeded_and_pinned_under_the_alias() {
+        let mut user_data = json!({"hostname": "dev-vm"});
+        let public = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample cabin-agent\n";
+        let private =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n";
+        pin_host_key(&mut user_data, private, public).unwrap();
+        assert_eq!(user_data["ssh_keys"]["ed25519_public"], public.trim());
+        assert_eq!(user_data["ssh_genkeytypes"], json!([]));
+        assert_eq!(
+            known_hosts_line("cabin-agent", public).unwrap(),
+            "cabin-agent ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample\n"
+        );
+        assert!(pin_host_key(&mut user_data, private, "ssh-rsa AAAA").is_err());
     }
 }

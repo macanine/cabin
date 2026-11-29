@@ -167,6 +167,11 @@ pub(crate) fn chrome_install(host: State<'_, Shared>, channel: Channel<TaskEvent
 }
 
 #[tauri::command]
+pub(crate) fn chrome_recover(host: State<'_, Shared>, channel: Channel<TaskEvent<()>>) {
+    spawn_task(&host, channel, |host| host.recover_chrome());
+}
+
+#[tauri::command]
 pub(crate) async fn desktop_apps(host: State<'_, Shared>) -> Result<Value, AppError> {
     blocking(&host, |host| host.desktop_apps()).await
 }
@@ -219,6 +224,47 @@ pub(crate) async fn chrome_display(
 #[tauri::command]
 pub(crate) async fn preview_forward(host: State<'_, Shared>, port: u16) -> Result<Value, AppError> {
     blocking(&host, move |host| host.preview_forward(port)).await
+}
+
+type Forwards = Vec<vm_core::port_forward::ForwardView>;
+
+#[tauri::command]
+pub(crate) async fn ports_list(host: State<'_, Shared>) -> Result<Forwards, AppError> {
+    blocking(&host, |host| host.ports()).await
+}
+
+#[tauri::command]
+pub(crate) async fn ports_discover(
+    host: State<'_, Shared>,
+) -> Result<Vec<vm_core::port_forward::GuestListener>, AppError> {
+    blocking(&host, |host| host.ports_discover()).await
+}
+
+#[tauri::command]
+pub(crate) async fn ports_add(
+    host: State<'_, Shared>,
+    direction: vm_core::port_forward::Direction,
+    guest_port: u16,
+    host_port: Option<u16>,
+    label: Option<String>,
+) -> Result<Forwards, AppError> {
+    blocking(&host, move |host| {
+        host.ports_add(direction, guest_port, host_port, label)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn ports_remove(
+    host: State<'_, Shared>,
+    id: String,
+) -> Result<Forwards, AppError> {
+    blocking(&host, move |host| host.ports_remove(&id)).await
+}
+
+#[tauri::command]
+pub(crate) async fn ports_retry(host: State<'_, Shared>, id: String) -> Result<Forwards, AppError> {
+    blocking(&host, move |host| host.ports_retry(&id)).await
 }
 
 #[tauri::command]

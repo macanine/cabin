@@ -27,6 +27,7 @@ import {
   type WindowTier,
 } from "../lib/agentLimits";
 import { appStore, useApp } from "./store";
+import { acceptCodexSnapshot, activeCodexQuota, codexScope, withCodexQuota } from "../lib/codexQuota";
 
 export interface UnifiedQuotaWindow extends LimitWindow {
   id: string;
@@ -90,6 +91,14 @@ let store: QuotaStoreState = {
 const listeners = new Set<() => void>();
 let claudeInFlight: Promise<void> | null = null;
 let codexInFlight: Promise<void> | null = null;
+/** Bumped by every published account mutation; refreshes that began before are dropped. */
+let codexEpoch = 0;
+
+function publishCodex(data: CodexAccounts, startedAtEpoch: number | null): boolean {
+  if (!acceptCodexSnapshot(store.codexData, data, startedAtEpoch, codexEpoch)) return false;
+  emit({ codexData: data, codexError: null, codexFetchedAt: Date.now() });
+  return true;
+}
 
 function emit(patch: Partial<QuotaStoreState>) {
   store = { ...store, ...patch };
@@ -171,13 +180,13 @@ export async function refreshCodexQuota(force = false): Promise<void> {
   if (fresh) return;
 
   emit({ codexLoading: true });
+  const started = codexEpoch;
   codexInFlight = agentsIpc
     .codexAccounts()
     .then(async (accounts) => {
-      emit({ codexData: accounts, codexError: null, codexFetchedAt: Date.now() });
+      if (!publishCodex(accounts, started)) return;
       if (accounts.activeAccountId) {
-        const refreshed = await agentsIpc.refreshCodexQuota();
-        emit({ codexData: refreshed, codexError: null, codexFetchedAt: Date.now() });
+        publishCodex(await agentsIpc.refreshCodexQuota(), started);
       }
     })
     .catch((cause: unknown) => {
@@ -192,12 +201,13 @@ export async function refreshCodexQuota(force = false): Promise<void> {
 
 /** Push mutated Codex account/quota state directly into the shared store. */
 export function setCodexAccountsSnapshot(data: CodexAccounts) {
-  emit({ codexData: data, codexError: null, codexFetchedAt: Date.now() });
+  if (publishCodex(data, null)) codexEpoch += 1;
 }
 
 export function setCodexQuotaSnapshot(quota: CodexQuota | null) {
-  if (!store.codexData) return;
-  emit({ codexData: { ...store.codexData, quota }, codexFetchedAt: Date.now() });
+  const next = withCodexQuota(store.codexData, quota);
+  if (!next || next === store.codexData) return;
+  emit({ codexData: next, codexFetchedAt: Date.now() });
 }
 
 /** Refresh every agent's live quota windows in parallel. */
@@ -263,12 +273,14 @@ function buildCodexSummary(agents: readonly AgentStatus[], state: QuotaStoreStat
   const installed = codexIsInstalled(agents);
   const data = installed ? state.codexData : null;
   const active = data?.accounts.find((account) => account.active) ?? null;
-  const quota = data?.quota ?? null;
-  const scope = `codex:${data?.activeAccountId ?? "default"}`;
+  const quota = activeCodexQuota(data);
+  const scope = codexScope(data);
+  const observedAt = quota?.observedAt ?? null;
   const plan = formatPlanName(quota?.planType ?? active?.planType);
   const accountLabel = active?.email ?? (active?.authMode === "apikey" ? "API key" : null);
 
-  const windows: UnifiedQuotaWindow[] = (quota && !quota.error ? quota.windows : []).map((w) => {
+  // A failed read keeps the last good windows, shown with their own time.
+  const windows: UnifiedQuotaWindow[] = (quota && (!quota.error || quota.stale) ? quota.windows : []).map((w) => {
     const used = Math.max(0, Math.min(100, w.usedPercent));
     const shortLabel = shortLimitLabel(w.label);
     return {
@@ -285,6 +297,8 @@ function buildCodexSummary(agents: readonly AgentStatus[], state: QuotaStoreStat
       windowMinutes: w.windowMinutes,
       resetsAt: w.resetsAt,
       resetText: null,
+      observedAt,
+      stale: quota?.stale ?? false,
     };
   });
 

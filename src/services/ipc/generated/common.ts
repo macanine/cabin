@@ -39,6 +39,37 @@ export type StorageEntry = { kind: StorageKind, bytes: number, cleanableBytes: n
 export type StorageVolume = { totalBytes: number, availableBytes: number, };
 export type CleanupTarget = "downloads" | "logs";
 export type CleanupResult = { removedBytes: number, failures: Array<string>, };
+export type Direction = "local" | "reverse";
+export type SavedForward = { id: string, direction: Direction, guestPort: number,
+/**
+ * For a local forward, the Mac port it last listened on (preferred
+ * next time); for a reverse one, the Mac port it reaches.
+ */
+hostPort: number | null, label: string | null, };
+export type ForwardState = "active" | "failed" | "stopped";
+export type ForwardView = { state: ForwardState,
+/**
+ * Where it listens now: `127.0.0.1:<port>` on the Mac, or in the guest.
+ */
+address: string | null,
+/**
+ * Why it listens on another port than asked.
+ */
+conflict: string | null, error: string | null,
+/**
+ * Unix ms of the next automatic attempt while backing off.
+ */
+retryAt: number | null, id: string, direction: Direction, guestPort: number,
+/**
+ * For a local forward, the Mac port it last listened on (preferred
+ * next time); for a reverse one, the Mac port it reaches.
+ */
+hostPort: number | null, label: string | null, };
+export type GuestListener = { port: number, address: string, process: string | null,
+/**
+ * A saved forward of this port, if any.
+ */
+forwardId: string | null, };
 export type StorageReport = { entries: Array<StorageEntry>, totalBytes: number, volume: StorageVolume | null, dataPath: string, appPath: string | null, diskCapacity: string | null, cleanupBlocked: string | null, logRetentionDays: number, };
 export type FolderAccessState = "available" | "readDenied" | "writeDenied" | "missing" | "unavailable";
 export type FolderAccess = { state: FolderAccessState, message: string | null, privacySettings: boolean, };
@@ -100,6 +131,7 @@ export type IpcCommand =
   | "browser_environment"
   | "browser_settings_save"
   | "chrome_install"
+  | "chrome_recover"
   | "chrome_open"
   | "chrome_stop"
   | "chrome_paste"
@@ -110,6 +142,11 @@ export type IpcCommand =
   | "desktop_launch"
   | "preview_forward"
   | "preview_close"
+  | "ports_list"
+  | "ports_discover"
+  | "ports_add"
+  | "ports_remove"
+  | "ports_retry"
   | "read_text_file"
   | "write_codex_export"
   | "window_chrome"

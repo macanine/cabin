@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 
 use super::antigravity_subagents;
 use super::launch;
+use super::provider_rules::{self, TurnFailure};
+use super::rpc::RpcError;
 use crate::agent_runtime::context::ChatContext;
 use crate::chat::Sink;
 use crate::model::{AgentKind, ChatConfigOption, ChatPermissionMode, SubagentState};
@@ -106,6 +108,35 @@ pub(super) trait AcpDialect: Send + Sync {
         if method == "session/update" {
             return Some(("session/update", Cow::Borrowed(params)));
         }
+        None
+    }
+
+    /// Rewrite one `session/update` payload (its `update` object) before the
+    /// view projects it: normalized tool fields, provider notices that fail
+    /// the turn, retries and compaction markers. `None` keeps the update; a
+    /// list replaces it with these updates, in order.
+    fn rewrite_update(&self, _update: &Value, _at: i64) -> Option<Vec<Value>> {
+        None
+    }
+
+    /// A `session/prompt` error in the provider's own words: a usage limit
+    /// with its reset, or a provider failure. `None` keeps the raw error.
+    fn prompt_failure(
+        &self,
+        _error: &RpcError,
+        _session_id: &str,
+        _at: i64,
+    ) -> Option<TurnFailure> {
+        None
+    }
+
+    /// Slash commands the chat never offers (they act outside this chat).
+    fn withheld_commands(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Why reopening a saved session failed, when the provider says so precisely.
+    fn reopen_refusal(&self, _error: &RpcError, _session: &str, _cwd: &str) -> Option<String> {
         None
     }
 
@@ -309,6 +340,58 @@ impl AcpDialect for AntigravityDialect {
             plans: false,
             subagents: true,
         }
+    }
+
+    fn rewrite_update(&self, update: &Value, at: i64) -> Option<Vec<Value>> {
+        match update["sessionUpdate"].as_str()? {
+            "agent_message_chunk" if update.pointer("/content/type") == Some(&json!("text")) => {
+                let text = update.pointer("/content/text").and_then(Value::as_str)?;
+                if let Some(failure) = provider_rules::antigravity_reply_failure(text, at) {
+                    return Some(vec![failure.notice()]);
+                }
+                provider_rules::antigravity_retry_notice(text).map(|cause| {
+                    vec![json!({
+                        "sessionUpdate": "notice",
+                        "severity": "warning",
+                        "title": "Antigravity is retrying the model call",
+                        "description": cause,
+                        "_meta": {"cabin/retry": true},
+                    })]
+                })
+            }
+            "tool_call" | "tool_call_update" => {
+                provider_rules::antigravity_normalize_tool(update).map(|next| vec![next])
+            }
+            _ => None,
+        }
+    }
+
+    fn prompt_failure(&self, error: &RpcError, session_id: &str, at: i64) -> Option<TurnFailure> {
+        let words = error_words(error);
+        if provider_rules::antigravity_session_lost(&words, session_id) {
+            return Some(TurnFailure {
+                detail: "Antigravity lost this session. Stop the chat and send the message again to continue in a new session.".into(),
+                frame: Some(words),
+                usage_limit: false,
+                resets_at: None,
+            });
+        }
+        let detail = provider_rules::antigravity_prompt_error_detail(&words);
+        let quota = provider_rules::antigravity_quota_failure(&format!("{words}\n{}", error.message), at);
+        if detail.is_none() && quota.is_none() {
+            return None;
+        }
+        Some(TurnFailure {
+            detail: detail.unwrap_or_else(|| words.clone()),
+            frame: Some(words),
+            usage_limit: quota.is_some(),
+            resets_at: quota.and_then(|(_, resets)| resets),
+        })
+    }
+
+    // `logout` would sign out the account every Antigravity chat shares.
+    fn withheld_commands(&self) -> &'static [&'static str] {
+        &["logout"]
     }
 
     fn child_scope_hint<'a>(
@@ -521,6 +604,35 @@ impl AcpDialect for OpencodeDialect {
         Some(ChildScopeHint::ChildSession { session_id, title })
     }
 
+    fn rewrite_update(&self, update: &Value, _at: i64) -> Option<Vec<Value>> {
+        match update["sessionUpdate"].as_str()? {
+            "tool_call" | "tool_call_update" => {
+                provider_rules::opencode_normalize_tool(update).map(|next| vec![next])
+            }
+            "session_info_update" => {
+                let compaction = provider_rules::opencode_compaction(update);
+                let retry = provider_rules::opencode_retry(update).flatten();
+                if compaction.is_none() && retry.is_none() {
+                    return None;
+                }
+                let mut updates = vec![update.clone()];
+                updates.extend(compaction);
+                updates.extend(retry);
+                Some(updates)
+            }
+            _ => None,
+        }
+    }
+
+    fn prompt_failure(&self, error: &RpcError, _session_id: &str, at: i64) -> Option<TurnFailure> {
+        provider_rules::opencode_prompt_failure(&error.message, error.data.as_ref(), at)
+    }
+
+    fn reopen_refusal(&self, error: &RpcError, session: &str, cwd: &str) -> Option<String> {
+        provider_rules::opencode_session_in_other_folder(error.code, error.data.as_ref(), session, cwd)
+            .then(|| format!("OpenCode keeps this session with another folder and will not open it in {cwd}."))
+    }
+
     fn child_settlement(&self, update: &Value) -> Option<ChildSettlement> {
         let state = update
             .pointer("/_meta/cabin~1child-status/status")
@@ -603,8 +715,24 @@ fn is_antigravity_invoke_subagent(name: Option<&str>, title: &str, raw_input: &V
             && (raw_input.get("TypeName").is_some() || raw_input.get("Prompt").is_some()))
 }
 
+/// The words of an RPC error: its data's `details`/`message`, else the message.
+fn error_words(error: &RpcError) -> String {
+    error
+        .data
+        .as_ref()
+        .and_then(|data| {
+            data.as_str()
+                .or_else(|| data["details"].as_str())
+                .or_else(|| data["message"].as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| error.message.clone())
+}
+
+// agy lists each level of a model family as `<family>-<level>`, including
+// `none` and `minimal` (Orca `ANTIGRAVITY_EFFORT_LEVELS`).
 fn split_effort_suffix(model: &str) -> Option<(&str, &str)> {
-    for suffix in ["xhigh", "high", "medium", "low", "max"] {
+    for suffix in ["xhigh", "high", "medium", "low", "max", "minimal", "none"] {
         if let Some(family) = model.strip_suffix(&format!("-{suffix}"))
             && !family.is_empty()
         {

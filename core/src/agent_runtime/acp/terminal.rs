@@ -184,6 +184,8 @@ impl Terminals {
             process.args(&args);
             process
         };
+        // Terminals the agent asks for cannot use sudo either.
+        crate::agent_runtime::confine::no_new_privileges(&mut process);
         process
             .current_dir(cwd)
             .envs(env.iter().map(|(key, value)| (key, value)))

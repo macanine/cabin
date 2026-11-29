@@ -549,7 +549,9 @@ fn reset_refuses_an_active_sync_or_a_mac_folder_inside_the_data_root() {
             .contains("finishing")
     );
     drop(active);
+    assert!(!sync.overlaps_host_path(&data).unwrap());
     sync.create(project(&nested, "nested")).unwrap();
+    assert!(sync.overlaps_host_path(&data).unwrap());
     assert!(
         sync.reset_storage::<()>(|| panic!("reset would erase a Mac folder"))
             .unwrap_err()
@@ -757,6 +759,45 @@ fn two_way_mode_end_to_end() {
     assert_eq!(
         read(&mac, ".git/HEAD").as_deref(),
         Some("ref: refs/heads/main")
+    );
+}
+
+#[test]
+fn a_vanished_guest_root_never_deletes_mac_files() {
+    let Some((_g, _s, manager, project, mac, vm)) = setup(SyncMode::TwoWay) else {
+        return;
+    };
+    manager.first_cycle(&project).unwrap();
+    assert!(read(&mac, "src/main.rs").is_some());
+    std::fs::remove_dir_all(&vm).unwrap();
+    let Err(error) = manager.cycle(&project, None) else {
+        panic!("a cycle over a vanished root must fail");
+    };
+    assert!(error.contains(agent_core::sync::MISSING_ROOT), "{error}");
+    assert!(
+        read(&mac, "src/main.rs").is_some(),
+        "the Mac copy must survive"
+    );
+    assert!(manager.resolve(&project.id, "src/main.rs", false).is_err());
+    assert!(read(&mac, "src/main.rs").is_some());
+}
+
+#[test]
+fn incoming_changes_obey_the_macs_exclusions() {
+    let Some((_g, _s, manager, project, mac, vm)) = setup(SyncMode::TwoWay) else {
+        return;
+    };
+    manager.first_cycle(&project).unwrap();
+    // The Mac excludes secrets in its own ignore file; the machine does not.
+    write(&mac, "config/.cabinignore", "secret.env\n", 2_000);
+    std::fs::create_dir_all(vm.join("config")).unwrap();
+    write(&vm, "config/secret.env", "TOKEN=1", 2_000);
+    write(&vm, "config/app.toml", "ok", 2_000);
+    manager.cycle(&project, None).unwrap();
+    assert_eq!(read(&mac, "config/app.toml").as_deref(), Some("ok"));
+    assert!(
+        read(&mac, "config/secret.env").is_none(),
+        "an excluded path is never written to the Mac"
     );
 }
 

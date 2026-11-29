@@ -10,6 +10,7 @@
 mod antigravity_subagents;
 mod dialect;
 mod launch;
+mod provider_rules;
 pub(super) mod rpc;
 mod terminal;
 mod view;
@@ -19,7 +20,7 @@ pub(super) use self::view::config_options;
 
 use crate::util::LockExt;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -29,6 +30,7 @@ use base64::Engine;
 use serde_json::{Value, json};
 
 use self::dialect::{AcpDialect, DialectCaps};
+use super::confine::{self, Access};
 use self::rpc::{Handler, Peer, RpcError};
 use self::terminal::Terminals;
 use self::view::View;
@@ -410,8 +412,15 @@ impl Client {
         Ok(rx)
     }
 
+    /// A client file or terminal operation, within this session's folder and mode.
+    fn confined(&self, path: &str, access: Access) -> std::result::Result<PathBuf, RpcError> {
+        let path = absolute(path)?;
+        confine::check(&self.root, &path, access, self.ctx.permission())
+            .map_err(|reason| RpcError::new(-32003, reason))
+    }
+
     fn read_file(&self, params: &Value) -> std::result::Result<Value, RpcError> {
-        let path = absolute(params["path"].as_str().unwrap_or_default())?;
+        let path = self.confined(params["path"].as_str().unwrap_or_default(), Access::Read)?;
         let text = std::fs::read_to_string(&path)
             .map_err(|error| RpcError::new(-32002, format!("{}: {error}", path.display())))?;
         let start = params["line"]
@@ -430,7 +439,7 @@ impl Client {
     }
 
     fn write_file(&self, params: &Value) -> std::result::Result<Value, RpcError> {
-        let path = absolute(params["path"].as_str().unwrap_or_default())?;
+        let path = self.confined(params["path"].as_str().unwrap_or_default(), Access::Write)?;
         let content = params["content"].as_str().unwrap_or_default();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -506,7 +515,14 @@ impl Handler for Client {
             "elicitation/create" => self.elicitation(params),
             "fs/read_text_file" => self.read_file(params),
             "fs/write_text_file" => self.write_file(params),
-            "terminal/create" => self.terminals.create(params, &self.root, &self.env),
+            "terminal/create" => {
+                let cwd = params["cwd"]
+                    .as_str()
+                    .filter(|cwd| Path::new(cwd).is_absolute())
+                    .map_or_else(|| self.root.display().to_string(), str::to_string);
+                self.confined(&cwd, Access::Run)?;
+                self.terminals.create(params, &self.root, &self.env)
+            }
             "terminal/output" => self.terminals.output(params),
             "terminal/wait_for_exit" => self.terminals.wait_for_exit(params),
             "terminal/kill" => self.terminals.kill(params),
@@ -673,17 +689,24 @@ impl AcpSession {
                 params["sessionId"] = json!(native);
                 client.view.set_session(native);
                 let result = if caps.resume {
-                    peer.request("session/resume", params, Some(START_TIMEOUT))
+                    peer.request_raw("session/resume", params, Some(START_TIMEOUT))
                 } else {
                     client.view.set_replaying(true);
-                    let result = peer.request("session/load", params, Some(START_TIMEOUT));
+                    let result = peer.request_raw("session/load", params, Some(START_TIMEOUT));
                     client.view.set_replaying(false);
                     result
                 };
-                match result {
+                let reason = match result {
+                    Ok(Ok(result)) => Ok(result),
+                    Ok(Err(error)) => Err(dialect
+                        .reopen_refusal(&error, native, &cwd)
+                        .unwrap_or_else(|| Error::from(error).to_string())),
+                    Err(error) => Err(error.to_string()),
+                };
+                match reason {
                     Ok(result) => Some((native.to_string(), result)),
-                    Err(error) => {
-                        notice_new_session(ctx, dialect.as_ref(), Some(&error.to_string()));
+                    Err(reason) => {
+                        notice_new_session(ctx, dialect.as_ref(), Some(&reason));
                         None
                     }
                 }
@@ -1007,6 +1030,12 @@ impl AcpSession {
                     .view
                     .end_turn(&self.ctx, &turn.id, result.get("usage"));
                 let stop = result["stopReason"].as_str().unwrap_or("end_turn");
+                // A provider notice (agy's quota or executor error) failed the
+                // turn, which still ends with `end_turn`.
+                if self.client.view.take_turn_failure() {
+                    self.ctx.finish_turn(false);
+                    return Ok(());
+                }
                 let notice = match stop {
                     "max_tokens" => Some("The reply hit the model's output limit."),
                     "max_turn_requests" => {
@@ -1028,6 +1057,20 @@ impl AcpSession {
             }
             Err(error) => {
                 self.client.view.end_turn(&self.ctx, &turn.id, None);
+                self.client.view.take_turn_failure();
+                if let Some(failure) = self
+                    .client
+                    .dialect
+                    .prompt_failure(&error, &self.session_id, crate::util::now_millis())
+                {
+                    self.client.view.update(
+                        &self.ctx,
+                        &json!({"sessionId": self.session_id, "update": failure.notice()}),
+                    );
+                    self.client.view.take_turn_failure();
+                    self.ctx.finish_turn(false);
+                    return Ok(());
+                }
                 let error = Error::from(error);
                 let _ = self.ctx.upsert(error_item(
                     &format!("acp-error:{}", turn.id),

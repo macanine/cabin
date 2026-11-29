@@ -238,7 +238,12 @@ impl Host {
                 }));
             };
             self.pending.locked().insert(id, reply);
-            let mut line = json!({ "id": id, "method": method, "params": params }).to_string();
+            // One correlation id per guest call (or the caller's), so host
+            // and guest events for this request can be read together.
+            let cid = cabin_diagnostics::correlation()
+                .unwrap_or_else(cabin_diagnostics::new_correlation_id);
+            let mut line =
+                json!({ "id": id, "cid": cid, "method": method, "params": params }).to_string();
             line.push('\n');
             if let Err(error) = link.outbox.try_send(line.into_bytes()) {
                 self.pending.locked().remove(&id);
@@ -382,6 +387,9 @@ impl Host {
         {
             self.sync.connect(ssh);
         }
+        // Saved port forwards follow the guest link too (each one's own
+        // failure stays on its row in the Ports panel).
+        let _ = self.machine.ports();
         // The first snapshot already has the installed CLIs and models. Their
         // version and sign-in checks are published separately after readiness.
         let _ = self.call_guest_with_timeout("agents_refresh", json!({}), Duration::from_secs(90));

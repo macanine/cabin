@@ -20,6 +20,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { bundleResources } from "./bundle-resources.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const isWin = process.platform === "win32";
@@ -103,6 +104,12 @@ if ((command === "dev" || command === "build") && !env.CABIN_PREBUILT_CABIND) {
   if (missing.length) {
     fail(`the guest daemon (${host.guest}) needs:\n  ${missing.join("\n  ")}`);
   }
+}
+
+// Linux packages carry the daemon for this host's architecture and the VM
+// configuration, as the macOS and Windows configs list them.
+if (host.name === "linux" && (command === "dev" || command === "build") && !args.includes("--config")) {
+  args.push("--config", JSON.stringify({ bundle: { resources: bundleResources("linux", host.guest) } }));
 }
 
 console.log(`tauri: ${host.name} host, guest ${host.guest}, CARGO_TARGET_DIR=${env.CARGO_TARGET_DIR ?? "(default)"}`);

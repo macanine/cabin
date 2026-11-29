@@ -19,8 +19,10 @@ import { StepProgress } from "../components/StepProgress";
 import { ChromeViewer, type ViewerState } from "../components/ChromeViewer";
 import { DISPLAY_ZOOMS, matchDisplay, zoomScale } from "../lib/chromeDisplay";
 import { useI18n } from "../i18n";
+import { recoveryStep, recoveryView } from "../lib/chromeRecovery";
 
 const INSTALLING = "Installing Chrome";
+const RECOVERING = "Recovering Chrome";
 const PROTOCOL_KEY = "cabin.chromeDisplayProtocol";
 const FIT_KEY = "cabin.chromeFitWindow";
 /** Resize settles this long before the desktop follows the window. */
@@ -28,7 +30,7 @@ const FIT_DELAY_MS = 900;
 /** Differences smaller than this (px) are not worth a resolution change. */
 const FIT_SLACK = 24;
 
-type Work = "install" | "open" | "stop" | "restart" | "display" | "spice";
+type Work = "install" | "recover" | "open" | "stop" | "restart" | "display" | "spice";
 
 function readFit(): boolean {
   try { return localStorage.getItem(FIT_KEY) === "1"; } catch { return false; }
@@ -95,7 +97,8 @@ export function ChromeView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [machine?.state, machine?.connection, machine?.busy, load]);
 
-  const installing = working === "install" || machine?.busy === INSTALLING;
+  const installing = working === "install" || working === "recover"
+    || machine?.busy === INSTALLING || machine?.busy === RECOVERING;
   const watchStatus = machine?.state === "running" && status?.configured;
   useEffect(() => {
     if (!installing && !watchStatus) return;
@@ -133,9 +136,16 @@ export function ChromeView() {
     return () => { cancelled = true; };
   }, [nativeAvailable, status?.running]);
 
+  async function recover() {
+    await run("recover", async () => {
+      await chromeIpc.recover();
+      uiActions.toast("Chrome recovery finished", "success");
+    });
+  }
+
   async function install() {
     const accepted = await confirmAction(
-      "Install Google Chrome in the machine?\n\nThe machine restarts during setup and running tasks stop. If setup fails, the machine's settings are put back and you can try again.",
+      "Install Google Chrome in the machine?\n\nThe machine restarts during setup and running tasks stop. Setup works on a separate disk layer; if it fails or Cabin quits, the machine returns exactly to how it was, including workspaces and files.",
       "Install Chrome", "Install Chrome",
     );
     if (!accepted) return;
@@ -215,7 +225,18 @@ export function ChromeView() {
   }
 
   if (installing) {
-    return <ChromeSetup running install={status?.install ?? null} />;
+    return <ChromeSetup running install={status?.install ?? null}
+      step={status?.recovery ? recoveryStep(status.recovery.phase) : undefined} />;
+  }
+
+  const pendingRecovery = recoveryView(status?.recovery);
+  if (status && pendingRecovery) {
+    return (
+      <Center tone="bad" title={pendingRecovery.title} error={error ?? status.recovery?.error}
+        action={<Button onClick={() => void recover()}>{pendingRecovery.action}</Button>}>
+        {pendingRecovery.detail}
+      </Center>
+    );
   }
 
   if (!status) {
@@ -385,9 +406,11 @@ export function ChromeView() {
   );
 }
 
-function ChromeSetup({ install, running = false, error, onRetry }: {
+function ChromeSetup({ install, running = false, error, onRetry, step }: {
   install: ChromeStatus["install"];
   running?: boolean;
+  /** The transaction's current phase, while one is recorded. */
+  step?: string;
   error?: string | null;
   onRetry?: () => void;
 }) {
@@ -399,8 +422,8 @@ function ChromeSetup({ install, running = false, error, onRetry }: {
         progress={null}
         title={running ? "Installing Chrome" : "Chrome setup stopped"}
         subtitle={running
-          ? "The machine restarts a couple of times. You can leave this page; setup continues in the background."
-          : "Chrome was not installed. The full setup log is below."}
+          ? `${step ? `${step}. ` : ""}The machine restarts a couple of times. You can leave this page; setup continues in the background.`
+          : "Chrome was not installed and the machine was restored. The full setup log is below."}
         aside={!running && onRetry ? <Button onClick={onRetry}>Retry Chrome setup</Button> : undefined}
       />
       {failure && <Note tone="bad" role="alert">{failure.length > 240 ? `${failure.slice(0, 237)}…` : failure}</Note>}

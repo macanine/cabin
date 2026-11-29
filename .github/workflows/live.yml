@@ -42,7 +42,9 @@ jobs:
         env:
           CABIN_TEST_IMAGE: ${{ secrets.CABIN_TEST_IMAGE }}
           CABIN_TEST_ENGINE_HOME: ${{ secrets.CABIN_TEST_ENGINE_HOME }}
-          CABIN_TEST_AGENTD: ${{ secrets.CABIN_TEST_AGENTD }}
+          # The daemon built above, from this commit (checked by the suites).
+          CABIN_TEST_AGENTD: ${{ github.workspace }}/core/target/aarch64-unknown-linux-musl/release/cabind
+          CABIN_TEST_REVISION: ${{ github.sha }}
           CABIND_TEST_BIN: ${{ github.workspace }}/core/target/aarch64-unknown-linux-musl/release/cabind
         run: >-
           cargo test --manifest-path vm/Cargo.toml
@@ -100,6 +102,7 @@ jobs:
         env:
           CABIN_TEST_IMAGE: ${{ vars.CABIN_WINDOWS_TEST_IMAGE }}
           CABIN_TEST_AGENTD: ${{ github.workspace }}/core/target/x86_64-unknown-linux-musl/release/cabind
+          CABIN_TEST_REVISION: ${{ github.sha }}
           CABIN_VENDOR_DIR: ${{ github.workspace }}/build/vendor/windows-x64
           CABIN_TEST_ACCEL: whpx
         run: |

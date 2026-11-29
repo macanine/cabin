@@ -94,6 +94,8 @@ impl StdioProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        // The agent and everything it starts cannot use sudo.
+        super::confine::no_new_privileges(&mut command);
         let mut child = command
             .spawn()
             .map_err(|error| Error::io(format!("start {program}"), error))?;

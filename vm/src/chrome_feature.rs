@@ -1,11 +1,9 @@
 //! Install Chrome on an existing machine, from the Chrome page.
 //!
-//! Chrome is not an installer option. Setup runs in place on the machine's
-//! disk (the scripts are idempotent, so a retry or a repair just runs them
-//! again); there are no disk snapshots. If setup fails, the host-side records
-//! it changed (instance configuration, step states, markers) are put back so
-//! the machine starts exactly as it was configured before, and a desktop that
-//! the machine did not have before is switched off again in the guest.
+//! Chrome is not an installer option. Installation and repair run as one
+//! transaction on a staged copy of the disk (`chrome_recovery`): a failure
+//! or an abrupt exit at any point leaves either the previous machine or the
+//! fully verified new one, never a mix.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -335,100 +333,292 @@ fn save_desktop_state(cfg: &Config, ctx: &mut StepContext) -> Result<()> {
     Ok(())
 }
 
-fn save_step_states(
-    cfg: &Config,
-    desktop_ctx: &mut StepContext,
-    browser_ctx: &mut StepContext,
-    data: &Value,
-) -> Result<()> {
-    save_desktop_state(cfg, desktop_ctx)?;
-    atomic_write_json(
-        &cfg.browser_marker_path(),
-        &json!({"installed": true, "name": cfg.name, "browser": browser::summary(cfg, Some(data))?, "installed_at": now_millis()}),
-        0o600,
-    )?;
-    browser_ctx.track_file(&cfg.browser_marker_path())?;
-    browser_ctx.set_meta("browser_fingerprint", json!(browser::fingerprint(cfg)?));
-    BrowserStep.save_applied(cfg, browser_ctx, "applied", None)?;
-    cfg.save_instance_meta()?;
-    Ok(())
+/// The real platform for `chrome_recovery`: QEMU, qemu-img and SSH.
+pub struct QemuPlatform {
+    ctx: StepContext,
+    agentd_binary: PathBuf,
+    /// Records for the desktop and browser steps, filled in by `verify`.
+    desktop_ctx: StepContext,
+    browser_ctx: StepContext,
 }
 
-/// Keep the machine's existing graphics and device settings; the desktop is
-/// shown through the guest's loopback VNC server over SSH.
-pub fn install(old: &Config, agentd_binary: &Path) -> Result<()> {
-    let mut cfg = old.clone();
-    cfg.desktop_env = Some("sway".into());
-    cfg.desktop_chrome = true;
-    cfg.browser["enabled"] = json!(true);
-    cfg.validate()?;
-    let ctx = StepContext::new(old, "chrome", "install")?;
-    let backup = Backup::take(old)?;
-    let was_running = Runtime::new(old).running();
-    let mut desktop_ctx = StepContext::new(&cfg, "desktop", "chrome-install")?;
-    let mut browser_ctx = StepContext::new(&cfg, "browser", "chrome-install")?;
-    desktop_ctx.agentd_binary = Some(agentd_binary.to_path_buf());
-    browser_ctx.agentd_binary = Some(agentd_binary.to_path_buf());
-    let result = (|| -> Result<()> {
-        stop(old, &ctx)?;
-        boot(&cfg, &ctx)?;
+impl QemuPlatform {
+    pub fn new(old: &Config, next: &Config, agentd_binary: &Path) -> Result<Self> {
+        let mut desktop_ctx = StepContext::new(next, "desktop", "chrome-install")?;
+        let mut browser_ctx = StepContext::new(next, "browser", "chrome-install")?;
+        desktop_ctx.agentd_binary = Some(agentd_binary.to_path_buf());
+        browser_ctx.agentd_binary = Some(agentd_binary.to_path_buf());
+        Ok(Self {
+            ctx: StepContext::new(old, "chrome", "install")?,
+            agentd_binary: agentd_binary.to_path_buf(),
+            desktop_ctx,
+            browser_ctx,
+        })
+    }
+
+    /// For recovery outside an install (startup, stop, maintenance).
+    pub fn for_recovery(cfg: &Config, agentd_binary: &Path) -> Result<Self> {
+        Self::new(cfg, cfg, agentd_binary)
+    }
+
+    fn restart(&mut self, cfg: &Config) -> Result<()> {
+        stop(cfg, &self.ctx)?;
+        boot(cfg, &self.ctx)?;
+        crate::agentd::ensure_helper(&Runtime::new(cfg), &self.agentd_binary)
+    }
+}
+
+impl crate::chrome_recovery::Platform for QemuPlatform {
+    fn alive(&self, cfg: &Config) -> bool {
+        Runtime::new(cfg).alive()
+    }
+
+    fn stop(&mut self, cfg: &Config) -> Result<()> {
+        let _ = crate::chrome_viewer::stop(cfg);
+        stop(cfg, &self.ctx)
+    }
+
+    fn image_info(&self, cfg: &Config, path: &Path) -> Result<crate::chrome_recovery::ImageInfo> {
+        crate::chrome_recovery::qemu_image_info(cfg, path)
+    }
+
+    fn create_overlay(&self, cfg: &Config, dir: &Path, base: &str, overlay: &str) -> Result<()> {
+        crate::chrome_recovery::qemu_img(
+            cfg,
+            dir,
+            &[
+                "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", base, overlay,
+            ],
+            Duration::from_secs(120),
+        )
+        .map(|_| ())
+    }
+
+    fn merge(&self, cfg: &Config, dir: &Path, overlay: &str) -> Result<()> {
+        // -d keeps the overlay intact, so a merge interrupted by an abrupt
+        // exit is simply run again from the start by recovery.
+        crate::chrome_recovery::qemu_img(
+            cfg,
+            dir,
+            &["commit", "-d", "-t", "writeback", overlay],
+            Duration::from_secs(3600),
+        )?;
+        let instance = cfg.instance_dir();
+        crate::chrome_recovery::qemu_img(
+            cfg,
+            &instance,
+            &["check", "-r", "leaks", "disk.qcow2"],
+            Duration::from_secs(600),
+        )?;
+        let disk = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(cfg.disk_path())?;
+        disk.sync_all()?;
+        Ok(())
+    }
+
+    fn free_bytes(&self, dir: &Path) -> u64 {
+        crate::util::disk_free_bytes(dir)
+    }
+
+    fn mutate(&mut self, staged: &Config) -> Result<Config> {
+        let mut cfg = staged.clone();
         let runtime = Runtime::new(&cfg);
-        crate::agentd::ensure_helper(&runtime, agentd_binary)?;
+        boot(&cfg, &self.ctx)?;
+        crate::agentd::ensure_helper(&runtime, &self.agentd_binary)?;
         crate::guest_dns::ensure(&cfg, &runtime)?;
         guest_script(
             &runtime,
-            &ctx,
+            &self.ctx,
             "Installing the desktop and Google Chrome",
             &desktop::install_script(&cfg)?,
             Duration::from_secs(1800),
         )?;
         guest_script(
             &runtime,
-            &ctx,
+            &self.ctx,
             "Checking the desktop and Chrome package",
             &desktop::verify_script(&cfg),
             Duration::from_secs(120),
         )?;
         // The desktop session starts on the next boot.
-        stop(&cfg, &ctx)?;
-        boot(&cfg, &ctx)?;
-        crate::agentd::ensure_helper(&runtime, agentd_binary)?;
+        self.restart(&cfg)?;
         match_guest_environment(&mut cfg, &runtime)?;
         let data = browser::resolve(&cfg)?;
         let profile = browser::install_profile(&data);
         guest_script(
             &runtime,
-            &ctx,
+            &self.ctx,
             "Configuring the browser profile",
             &browser::install_script_preserving_system(&cfg, &profile)?,
             Duration::from_secs(600),
         )?;
+        Ok(cfg)
+    }
+
+    fn verify(&mut self, staged: &Config) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+        let cfg = staged;
+        let runtime = Runtime::new(cfg);
+        // Verify what a normal start sees: a fresh boot of the candidate.
+        self.restart(cfg)?;
+        let data = browser::resolve(cfg)?;
+        let profile = browser::install_profile(&data);
         guest_script(
             &runtime,
-            &ctx,
-            "Checking the browser profile",
-            &browser::verify_script_preserving_system(&cfg, &profile)?,
+            &self.ctx,
+            "Checking the desktop and Chrome package",
+            &desktop::verify_script(cfg),
             Duration::from_secs(120),
         )?;
-        stop(&cfg, &ctx)?;
-        boot(&cfg, &ctx)?;
-        crate::agentd::ensure_helper(&runtime, agentd_binary)?;
+        guest_script(
+            &runtime,
+            &self.ctx,
+            "Checking the effective browser profile",
+            &browser::verify_script_preserving_system(cfg, &profile)?,
+            Duration::from_secs(120),
+        )?;
+        self.ctx.log("Checking the desktop session");
         desktop::wait_for_vnc(&runtime)?;
-        prepare_running(&cfg, agentd_binary)?;
-        save_step_states(&cfg, &mut desktop_ctx, &mut browser_ctx, &data)
-    })();
-    let Err(error) = result else {
-        return Ok(());
-    };
-    ctx.log(&format!("Chrome setup failed: {error}"));
-    match put_back(old, &cfg, &ctx, &backup, was_running, agentd_binary) {
-        Ok(()) => message(format!(
-            "Chrome setup failed: {error}. The machine's settings were put back; you can try again."
-        )),
-        Err(cleanup) => message(format!(
-            "Chrome setup failed: {error}. Putting the machine's settings back also failed: {cleanup}"
-        )),
+        self.ctx.log("Checking the desktop viewer");
+        probe_viewer(cfg)?;
+        guest_script(
+            &runtime,
+            &self.ctx,
+            "Starting Chrome with a temporary profile",
+            &runtime_probe_script(cfg),
+            Duration::from_secs(150),
+        )?;
+        prepare_running(cfg, &self.agentd_binary)?;
+        render_records(cfg, &mut self.desktop_ctx, &mut self.browser_ctx, &data)
     }
+
+    fn log(&self, text: &str) {
+        self.ctx.log(text);
+    }
+}
+
+/// Open the viewer bridge (as the Chrome page does) and read the RFB greeting
+/// from wayvnc through it, then close it again.
+fn probe_viewer(cfg: &Config) -> Result<()> {
+    let url = crate::chrome_viewer::start(cfg)?;
+    let result = crate::chrome_viewer::probe(cfg, &url, Duration::from_secs(20));
+    let _ = crate::chrome_viewer::stop(cfg);
+    result
+}
+
+/// Run the installed Chrome headless against a throwaway profile. The
+/// managed user profile is listed before and after and must be unchanged.
+pub fn runtime_probe_script(cfg: &Config) -> String {
+    let user = crate::util::shell_quote(&cfg.username);
+    format!(
+        "set -eu\nuser={user}\nhome=$(getent passwd \"$user\" | cut -d: -f6)\nprofile=\"$home/.config/google-chrome-vmctl\"\nlisting() {{ if [ -d \"$profile\" ]; then find \"$profile\" -maxdepth 2 -printf '%p %s %T@\\n' | sort | sha256sum; else echo absent; fi; }}\nbefore=$(listing)\nprobe=$(sudo -n -u \"$user\" mktemp -d /tmp/cabin-chrome-probe.XXXXXX)\ntrap 'rm -rf \"$probe\"' EXIT\nout=$(sudo -n -u \"$user\" timeout 120 google-chrome-stable --headless=new --no-first-run --no-default-browser-check --disable-gpu --disable-dev-shm-usage --user-data-dir=\"$probe\" --dump-dom 'data:text/html,<p>cabin-runtime-ok</p>' 2>/dev/null)\nprintf '%s' \"$out\" | grep -q cabin-runtime-ok || {{ echo 'Chrome did not render the probe page'; exit 41; }}\n[ \"$(listing)\" = \"$before\" ] || {{ echo 'The probe changed the user browser profile'; exit 42; }}\necho 'Chrome runtime probe passed'\n"
+    )
+}
+
+/// The host records a committed install publishes, rendered without writing
+/// them: `instance.json`, both markers and both step states.
+fn render_records(
+    cfg: &Config,
+    desktop_ctx: &mut StepContext,
+    browser_ctx: &mut StepContext,
+    data: &Value,
+) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    let pretty = |value: &Value| (crate::py_json::dumps_pretty(value) + "\n").into_bytes();
+    let desktop_marker = pretty(&json!({
+        "installed": true, "name": cfg.name, "desktop": desktop::summary(cfg),
+        "installed_at": now_millis(),
+    }));
+    desktop_ctx.track_bytes(&cfg.desktop_marker_path(), &desktop_marker);
+    desktop_ctx.set_meta("desktop_fingerprint", json!(desktop::fingerprint(cfg)));
+    desktop_ctx.set_meta("desktop_env", json!(cfg.desktop_env));
+    let browser_marker = pretty(&json!({
+        "installed": true, "name": cfg.name, "browser": browser::summary(cfg, Some(data))?,
+        "installed_at": now_millis(),
+    }));
+    browser_ctx.track_bytes(&cfg.browser_marker_path(), &browser_marker);
+    browser_ctx.set_meta("browser_fingerprint", json!(browser::fingerprint(cfg)?));
+    let desktop_state = pretty(&DesktopStep.applied_state(cfg, desktop_ctx, "applied", None));
+    let browser_state = pretty(&BrowserStep.applied_state(cfg, browser_ctx, "applied", None));
+    Ok(vec![
+        (cfg.instance_meta_path(), cfg.instance_meta_bytes()),
+        (cfg.desktop_marker_path(), desktop_marker),
+        (cfg.browser_marker_path(), browser_marker),
+        (state_path(&cfg.home, &cfg.name, "desktop"), desktop_state),
+        (state_path(&cfg.home, &cfg.name, "browser"), browser_state),
+    ])
+}
+
+/// Whether Chrome is already set up, so a new run is a repair.
+pub fn is_repair(cfg: &Config) -> bool {
+    cfg.desktop_chrome && cfg.browser_enabled() && cfg.browser_marker_path().is_file()
+}
+
+/// Install or repair Chrome as one transaction (`chrome_recovery`). The
+/// caller holds the machine operation lock. On success the machine runs the
+/// committed disk; on failure it runs the restored one if it was running.
+pub fn install(old: &Config, agentd_binary: &Path) -> Result<()> {
+    let mut cfg = old.clone();
+    cfg.desktop_env = Some("sway".into());
+    cfg.desktop_chrome = true;
+    cfg.browser["enabled"] = json!(true);
+    cfg.validate()?;
+    if !agentd_binary.is_file() {
+        return message(format!(
+            "The guest service binary is missing: {}",
+            agentd_binary.display()
+        ));
+    }
+    let kind = if is_repair(old) {
+        crate::chrome_recovery::Kind::Repair
+    } else {
+        crate::chrome_recovery::Kind::Install
+    };
+    let was_running = Runtime::new(old).running();
+    let mut platform = QemuPlatform::new(old, &cfg, agentd_binary)?;
+    let result = crate::chrome_recovery::run(&mut platform, old, &cfg, kind);
+    let ctx = &platform.ctx;
+    match result {
+        Ok(_) => {
+            let committed =
+                crate::config::load_instance_config(&old.project_root, &old.home, &old.name)?;
+            boot(&committed, ctx)?;
+            crate::agentd::ensure_helper(&Runtime::new(&committed), agentd_binary)?;
+            desktop::wait_for_vnc(&Runtime::new(&committed))?;
+            prepare_running(&committed, agentd_binary)
+        }
+        Err(error) if crate::chrome_recovery::is_crash(&error) => Err(error),
+        Err(error) => {
+            ctx.log(&format!("Chrome setup failed: {error}"));
+            if was_running && !crate::chrome_recovery::pending(old) {
+                let restored =
+                    crate::config::load_instance_config(&old.project_root, &old.home, &old.name)?;
+                if let Err(restart) =
+                    boot(&restored, ctx).and_then(|()| prepare_running(&restored, agentd_binary))
+                {
+                    return message(format!(
+                        "Chrome setup failed: {error}. The machine was restored but did not restart: {restart}"
+                    ));
+                }
+            }
+            message(format!("Chrome setup failed: {error}"))
+        }
+    }
+}
+
+/// Finish or undo an interrupted Chrome transaction. Call under the machine
+/// operation lock before anything boots, stops or maintains the disk.
+pub fn reconcile(cfg: &Config, agentd_binary: &Path) -> Result<crate::chrome_recovery::Outcome> {
+    if !crate::chrome_recovery::dir(cfg).exists() {
+        return Ok(crate::chrome_recovery::Outcome::Clean);
+    }
+    let mut platform = QemuPlatform::for_recovery(cfg, agentd_binary)?;
+    crate::chrome_recovery::reconcile(&mut platform, cfg).map_err(|error| {
+        crate::Error::Message(format!(
+            "Chrome recovery could not finish: {error}. Retry recovery from the Chrome page; the journal in {} was kept.",
+            crate::chrome_recovery::dir(cfg).display()
+        ))
+    })
 }
 
 /// Apply changed browser settings to the running machine without a
@@ -515,34 +705,6 @@ pub fn apply_profile(old: &Config, updated: &Config, agentd_binary: &Path) -> Re
             }
         }
     }
-}
-
-/// After a failed setup: switch a desktop the machine did not have back off
-/// in the guest (best effort), restore the host records, restart if needed.
-fn put_back(
-    old: &Config,
-    cfg: &Config,
-    ctx: &StepContext,
-    backup: &Backup,
-    was_running: bool,
-    agentd_binary: &Path,
-) -> Result<()> {
-    let runtime = Runtime::new(cfg);
-    if old.desktop_env.is_none() && runtime.alive() {
-        let (_, output) = runtime.ssh_capture(
-            "sudo -n systemctl disable sway-autologin.service 2>/dev/null; sudo -n systemctl set-default multi-user.target",
-            Duration::from_secs(30),
-        );
-        ctx.log(&output);
-    }
-    stop(cfg, ctx)?;
-    backup.restore()?;
-    if was_running {
-        let old = crate::config::load_instance_config(&old.project_root, &old.home, &old.name)?;
-        boot(&old, ctx)?;
-        prepare_running(&old, agentd_binary)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

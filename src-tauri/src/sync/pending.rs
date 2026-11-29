@@ -86,12 +86,25 @@ impl Pending {
         self.0.retain(|path, transfer| {
             let ours = host.get(path);
             let theirs = guest.get(path);
-            if matches!((ours, theirs), (None, None))
-                || ours
-                    .zip(theirs)
-                    .is_some_and(|(ours, theirs)| plan::same(ours, theirs))
-            {
-                return false;
+            // Both sides agree: record that in the base before the transfer
+            // is cleared, so the base the caller saves already holds the
+            // recovered state and a crash between the two writes repeats it.
+            match (ours, theirs) {
+                (None, None) => {
+                    base.remove(path);
+                    return false;
+                }
+                (Some(ours), Some(theirs)) if plan::same(ours, theirs) => {
+                    base.insert(
+                        path.clone(),
+                        BaseRecord {
+                            mac: Stamp::from(ours),
+                            vm: Stamp::from(theirs),
+                        },
+                    );
+                    return false;
+                }
+                _ => {}
             }
             let actual = match transfer.destination {
                 Destination::Host => ours,
@@ -175,5 +188,30 @@ mod tests {
         let mut actions = plan::reconcile(SyncMode::Mirror, &base, &wanted, &different);
         pending.protect(&mut actions);
         assert_eq!(actions, [Action::Conflict("file".into())]);
+    }
+
+    #[test]
+    fn a_transfer_that_both_sides_agree_on_is_recorded_before_it_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.json");
+        let old = file(1);
+        let new = file(2);
+        let mut pending = Pending::default();
+        pending.prepare(Destination::Guest, &new, &old, new.keys());
+        pending.save(&path).unwrap();
+        let mut base = plan::next_base(&Base::new(), &old, &old, &[]);
+        // The transfer published and the acknowledgment was lost.
+        Pending::load(&path).unwrap().observe(&mut base, &new, &new);
+        assert_eq!(plan::reconcile(SyncMode::TwoWay, &base, &new, &new), []);
+        assert!(
+            plan::base_is_current(&base, &new, &new),
+            "the base holds the recovered state"
+        );
+        // Replaying the same recovery after a crash before `pending.save` is harmless.
+        let mut again = base.clone();
+        Pending::load(&path)
+            .unwrap()
+            .observe(&mut again, &new, &new);
+        assert_eq!(again, base);
     }
 }

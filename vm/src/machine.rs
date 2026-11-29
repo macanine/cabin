@@ -352,6 +352,29 @@ impl Machine {
         FileLock::acquire(&StatePaths::new(&self.home).operation_lock())
     }
 
+    /// The operation lock, after finishing or undoing an interrupted Chrome
+    /// transaction. Every path that boots, stops or maintains the disk uses
+    /// it, so none can start the committed image while a candidate depends
+    /// on it or remove the journal before recovery is verified.
+    fn lock_reconciled(&self) -> Result<FileLock> {
+        let lock = self.lock()?;
+        if let Ok(cfg) = self.config() {
+            crate::chrome_feature::reconcile(&cfg, &self.agentd_binary)?;
+        }
+        Ok(lock)
+    }
+
+    /// An interrupted Chrome install or repair that still needs recovery.
+    pub fn chrome_recovery(&self) -> Result<Option<crate::chrome_recovery::Status>> {
+        crate::chrome_recovery::status(&self.config()?)
+    }
+
+    /// Retry recovery of an interrupted Chrome transaction (the Chrome page).
+    pub fn recover_chrome(&self) -> Result<crate::chrome_recovery::Outcome> {
+        let _lock = self.lock()?;
+        crate::chrome_feature::reconcile(&self.config()?, &self.agentd_binary)
+    }
+
     pub fn installed(&self) -> bool {
         let instance = StatePaths::new(&self.home).instance(NAME);
         [instance.meta(), instance.disk()].iter().any(|path| {
@@ -376,7 +399,7 @@ impl Machine {
     }
 
     pub fn enable_spice(&self) -> Result<()> {
-        let _lock = self.lock()?;
+        let _lock = self.lock_reconciled()?;
         crate::chrome_feature::enable_spice(&self.config()?, &self.agentd_binary)
     }
 
@@ -390,7 +413,7 @@ impl Machine {
     /// place); anything else writes the profile again and restarts Chrome.
     /// Neither needs a reinstall or a reboot.
     pub fn set_browser_settings(&self, settings: &crate::browser::Settings) -> Result<()> {
-        let _lock = self.lock()?;
+        let _lock = self.lock_reconciled()?;
         let old = self.config()?;
         let updated = crate::browser::with_settings(&old, settings)?;
         if old.browser == updated.browser {
@@ -416,13 +439,13 @@ impl Machine {
         let _lock = if request["action"] == "status" {
             None
         } else {
-            Some(self.lock()?)
+            Some(self.lock_reconciled()?)
         };
         crate::shell::browser_native_display(&self.home, NAME, request)
     }
 
     pub fn desktop_viewer(&self, protocol: &str, parent_origin: Option<&str>) -> Result<String> {
-        let _lock = self.lock()?;
+        let _lock = self.lock_reconciled()?;
         let cfg = self.config()?;
         if !crate::desktop::enabled(&cfg) {
             return crate::util::message("The machine does not have a Sway desktop");
@@ -438,6 +461,35 @@ impl Machine {
     pub fn preview_url(&self, port: u16) -> Result<String> {
         let cfg = self.config()?;
         crate::preview_forward::start(&cfg, port)
+    }
+
+    /// Saved port forwards, restoring any that are not running.
+    pub fn ports(&self) -> Result<Vec<crate::port_forward::ForwardView>> {
+        crate::port_forward::reconcile(&self.config()?)
+    }
+
+    pub fn ports_discover(&self) -> Result<Vec<crate::port_forward::GuestListener>> {
+        crate::port_forward::discover(&self.config()?)
+    }
+
+    pub fn ports_add(
+        &self,
+        direction: crate::port_forward::Direction,
+        guest_port: u16,
+        host_port: Option<u16>,
+        label: Option<String>,
+    ) -> Result<Vec<crate::port_forward::ForwardView>> {
+        crate::port_forward::add(&self.config()?, direction, guest_port, host_port, label)
+    }
+
+    pub fn ports_remove(&self, id: &str) -> Result<Vec<crate::port_forward::ForwardView>> {
+        let cfg = self.config()?;
+        crate::port_forward::remove(&cfg.instance_dir(), id)?;
+        crate::port_forward::reconcile(&cfg)
+    }
+
+    pub fn ports_retry(&self, id: &str) -> Result<Vec<crate::port_forward::ForwardView>> {
+        crate::port_forward::retry(&self.config()?, id)
     }
 
     pub fn preview_close(&self, port: u16) -> Result<()> {
@@ -462,7 +514,7 @@ impl Machine {
         target: crate::storage::CleanupTarget,
     ) -> Result<crate::storage::CleanupResult> {
         reject_symlink(&self.home)?;
-        let _lock = self.lock()?;
+        let _lock = self.lock_reconciled()?;
         let paths = StatePaths::new(&self.home);
         reject_symlink(&paths.instances())?;
         reject_symlink(paths.instance(NAME).root())?;
@@ -477,7 +529,7 @@ impl Machine {
         request: crate::resources::ResourceRequest,
         cancel_disk: bool,
     ) -> Result<Option<crate::resources::ResourceRequest>> {
-        let _lock = self.lock()?;
+        let _lock = self.lock_reconciled()?;
         self.lifecycle.check()?;
         let cfg = self.config()?;
         if cancel_disk {
@@ -755,7 +807,7 @@ impl Machine {
     /// Check every step without changing anything. On a healthy install all
     /// steps report `satisfied`, i.e. re-applying would be a no-op.
     pub fn verify(&self) -> Result<Vec<StepProgress>> {
-        let lock = self.lock()?;
+        let lock = self.lock_reconciled()?;
         let cfg = self.config()?;
         let rows = Runner::new(cfg.clone())?
             .with_agentd(&self.agentd_binary)
@@ -795,7 +847,7 @@ impl Machine {
         apt_mirror: Option<Option<String>>,
         on_progress: impl Fn(Vec<StepProgress>) + Send + Sync + 'static,
     ) -> Result<MachineInfo> {
-        let lock = self.lock()?;
+        let lock = self.lock_reconciled()?;
         let mut cfg = self.config()?;
         let install = self.begin_install(&cfg)?;
         if let Some(mirror) = apt_mirror {
@@ -912,6 +964,16 @@ impl Machine {
         let lock = self.lock()?;
         self.lifecycle.check()?;
         let cfg = self.config()?;
+        match crate::chrome_feature::reconcile(&cfg, &self.agentd_binary)? {
+            crate::chrome_recovery::Outcome::Clean => {}
+            crate::chrome_recovery::Outcome::RolledBack(_) => {
+                attempt.note("Restored the machine from before an interrupted Chrome setup")
+            }
+            crate::chrome_recovery::Outcome::Committed(_) => {
+                attempt.note("Finished committing an interrupted Chrome setup")
+            }
+        }
+        let cfg = self.config()?;
         let runtime = Runtime::new(&cfg);
         if runtime.running() {
             if cfg!(windows)
@@ -962,7 +1024,7 @@ impl Machine {
     }
 
     pub fn stop(&self) -> Result<MachineInfo> {
-        let lock = self.lock()?;
+        let lock = self.lock_reconciled()?;
         if let Ok(cfg) = self.config() {
             Runner::new(cfg.clone())?
                 .with_agentd(&self.agentd_binary)
@@ -983,6 +1045,14 @@ impl Machine {
     /// cached images, logs and network settings. Keep the lock inode while
     /// holding it so another process cannot start a concurrent operation.
     pub fn destroy(&self) -> Result<MachineInfo> {
+        self.destroy_protecting(&[])
+    }
+
+    /// `destroy`, refusing to remove any path that holds a shared folder:
+    /// the caller's (synced Mac folders) and the machine's own folder
+    /// mappings. Every path is resolved again just before the removals, so a
+    /// folder moved or symlinked into app data since it was shared is caught.
+    pub fn destroy_protecting(&self, shared: &[PathBuf]) -> Result<MachineInfo> {
         reject_symlink(&self.home)?;
         if let Ok(root) = self.home.canonicalize()
             && (root.parent().is_none()
@@ -1033,7 +1103,16 @@ impl Machine {
         }
         // Remove only paths owned by the app. The data root may be shared
         // with user files, and other processes need the same lock inode.
-        for path in [
+        let mut protected: Vec<PathBuf> = shared.to_vec();
+        if let Ok(cfg) = self.config() {
+            protected.extend(
+                crate::workspace::mappings(&cfg)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|mapping| PathBuf::from(mapping.host_path)),
+            );
+        }
+        let removals = [
             paths.instances(),
             paths.images(),
             paths.engines(),
@@ -1045,7 +1124,15 @@ impl Machine {
             self.home.join("network"),
             self.home.join("sync"),
             self.home.join("destroy.log"),
-        ] {
+        ];
+        if let Some((path, folder)) = shared_inside(&removals, &protected) {
+            return crate::util::message(format!(
+                "{} holds the shared folder {}. Move or unshare it before erasing the machine; nothing was removed.",
+                path.display(),
+                folder.display()
+            ));
+        }
+        for path in removals {
             crate::util::remove_path(&path).map_err(|error| {
                 crate::Error::Message(format!(
                     "Could not remove {}: {error}. Retry the reset to finish cleanup.",
@@ -1061,6 +1148,28 @@ impl Machine {
     pub fn steps(&self) -> Result<Value> {
         Runner::new(self.config()?)?.status()
     }
+}
+
+/// The first removal path that contains (or is) a shared folder, comparing
+/// paths as they resolve now.
+fn shared_inside<'a>(
+    removals: &'a [PathBuf],
+    shared: &'a [PathBuf],
+) -> Option<(&'a PathBuf, &'a PathBuf)> {
+    let resolve = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    removals.iter().find_map(|removal| {
+        if std::fs::symlink_metadata(removal).is_err() {
+            return None;
+        }
+        let removal_now = resolve(removal);
+        shared
+            .iter()
+            .find(|folder| {
+                let folder_now = resolve(folder);
+                folder_now.starts_with(&removal_now) || folder.starts_with(removal)
+            })
+            .map(|folder| (removal, folder))
+    })
 }
 
 /// Why `name` cannot be the VM's Linux user (same rules as the UI).
@@ -1377,6 +1486,40 @@ mod tests {
     }
 
     #[cfg(not(windows))]
+    #[test]
+    fn destroy_keeps_everything_when_a_shared_folder_is_inside_app_data() {
+        let home =
+            std::env::temp_dir().join(format!("cabin-destroy-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let machine = Machine::new(&home, concat!(env!("CARGO_MANIFEST_DIR")));
+        let logs = StatePaths::new(&home).logs();
+        let shared = logs.join("my-project");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("notes.txt"), "keep").unwrap();
+        std::fs::create_dir_all(StatePaths::new(&home).images()).unwrap();
+        // A symlink elsewhere that resolves into app data is caught too.
+        let outside =
+            std::env::temp_dir().join(format!("cabin-destroy-link-{}", std::process::id()));
+        let _ = std::fs::remove_file(&outside);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&shared, &outside).unwrap();
+        #[cfg(not(unix))]
+        let outside = shared.clone();
+        let error = machine
+            .destroy_protecting(std::slice::from_ref(&outside))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nothing was removed"), "{error}");
+        assert!(shared.join("notes.txt").is_file());
+        assert!(
+            StatePaths::new(&home).images().is_dir(),
+            "no path was removed"
+        );
+        machine.destroy_protecting(&[]).unwrap();
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn destroy_refuses_a_symlinked_data_directory() {
         let base = std::env::temp_dir().join(format!("vm-destroy-link-{}", std::process::id()));

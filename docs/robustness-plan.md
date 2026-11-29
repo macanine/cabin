@@ -1,5 +1,9 @@
 # Robustness plan: install and run on every supported machine
 
+> **Historical document.** This plan records how an earlier phase of Cabin was designed. It is
+> kept for context and may not match current behavior; see [README.md](../README.md) and
+> [PLAN.md](../PLAN.md) for what Cabin does now.
+
 Goal: a fresh Cabin install works on any supported Mac (Apple Silicon, macOS 14+) and
 Windows PC (Windows 10 22H2+/11, x64). Every failure along the way is
 retried when it is transient, explained when it is not, and never leaves the machine in a state

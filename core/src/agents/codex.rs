@@ -22,6 +22,10 @@ use crate::model::{
 use crate::system::CommandSpec;
 use crate::util::now_millis;
 
+mod consistency;
+#[cfg(test)]
+mod race_tests;
+
 pub struct Codex;
 
 static SPEC: AgentSpec = AgentSpec {
@@ -273,6 +277,10 @@ impl super::extensions::McpCodec for Mcp {
 struct AccountIndex {
     #[serde(default)]
     active_account_id: Option<String>,
+    /// Bumped whenever the active identity changes (switch, sign-out, a
+    /// login made outside Cabin), so a read that began before is discarded.
+    #[serde(default)]
+    generation: u64,
     #[serde(default)]
     accounts: Vec<StoredAccount>,
 }
@@ -294,12 +302,20 @@ struct StoredAccount {
     last_used_at: Option<i64>,
     #[serde(default)]
     quota: Option<CodexQuota>,
+    /// Plan-independent identity: a plan change is the same account.
+    #[serde(default)]
+    identity: Option<String>,
+    /// When the stored reading's request started, and its order among reads
+    /// that started in the same millisecond.
+    #[serde(default)]
+    quota_read: Option<(i64, u64)>,
 }
 
 #[derive(Clone)]
 struct ParsedAuth {
     bytes: Vec<u8>,
     fingerprint: String,
+    identity: String,
     email: Option<String>,
     plan_type: Option<String>,
     auth_mode: String,
@@ -379,6 +395,23 @@ fn fingerprint(auth_mode: &str, account_id: &str, email: &str, plan: &str, bytes
     digest.update(email.as_bytes());
     digest.update([0]);
     digest.update(plan.as_bytes());
+    if account_id.is_empty() && auth_mode == "apikey" {
+        digest.update([0]);
+        digest.update(bytes);
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// The stable identity of a login: its auth mode, ChatGPT account and email
+/// (not its plan). API keys without an account are identified by the key.
+fn identity(auth_mode: &str, account_id: &str, email: &str, bytes: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"cabin codex identity\0");
+    digest.update(auth_mode.as_bytes());
+    digest.update([0]);
+    digest.update(account_id.as_bytes());
+    digest.update([0]);
+    digest.update(email.to_lowercase().as_bytes());
     if account_id.is_empty() && auth_mode == "apikey" {
         digest.update([0]);
         digest.update(bytes);
@@ -476,6 +509,7 @@ fn parse_auth_with_hints(text: &str, hints: AuthHints) -> Result<ParsedAuth> {
             plan_type.as_deref().unwrap_or(""),
             &bytes,
         ),
+        identity: identity(&auth_mode, account_id, email.as_deref().unwrap_or(""), &bytes),
         bytes,
         email,
         plan_type,
@@ -688,7 +722,9 @@ fn load_credentials(ctx: &Context, account: &StoredAccount) -> Result<ParsedAuth
     let text = fs::read_to_string(&path)
         .map_err(|error| Error::path("read saved Codex credentials", &path, error))?;
     let parsed = parse_auth(&text)?;
-    if parsed.fingerprint != account.fingerprint {
+    if parsed.fingerprint != account.fingerprint
+        && account.identity.as_deref() != Some(parsed.identity.as_str())
+    {
         return Err(Error::Conflict(
             "The saved Codex credential changed outside Cabin; import it again".into(),
         ));
@@ -697,11 +733,13 @@ fn load_credentials(ctx: &Context, account: &StoredAccount) -> Result<ParsedAuth
 }
 
 fn upsert(index: &mut AccountIndex, parsed: ParsedAuth, now: i64, used: bool) -> String {
-    if let Some(account) = index
-        .accounts
-        .iter_mut()
-        .find(|account| account.fingerprint == parsed.fingerprint)
-    {
+    if let Some(account) = index.accounts.iter_mut().find(|account| {
+        account.fingerprint == parsed.fingerprint
+            || account.identity.as_deref() == Some(parsed.identity.as_str())
+    }) {
+        // Same login: rotated tokens or a changed plan keep the account.
+        account.fingerprint = parsed.fingerprint;
+        account.identity = Some(parsed.identity);
         account.email = parsed.email;
         account.plan_type = parsed.plan_type;
         account.auth_mode = parsed.auth_mode;
@@ -722,15 +760,21 @@ fn upsert(index: &mut AccountIndex, parsed: ParsedAuth, now: i64, used: bool) ->
         imported_at: now,
         last_used_at: used.then_some(now),
         quota: None,
+        identity: Some(parsed.identity),
+        quota_read: None,
     });
     id
 }
 
-/// Keep the active snapshot current when Codex rotates refresh tokens.
-fn sync_live(ctx: &Context) -> Result<Option<String>> {
+/// Keep the active snapshot current when Codex rotates refresh tokens, and
+/// follow a sign-in or sign-out made outside Cabin. The native `auth.json`
+/// is the source of truth, so this also finishes a switch whose index write
+/// was interrupted. Callers hold the account lock.
+fn sync_live(ctx: &Context, _lock: &consistency::Guard) -> Result<Option<String>> {
     let Some(parsed) = read_auth(&auth_path(ctx))? else {
         let mut index = read_index(ctx)?;
         if index.active_account_id.take().is_some() {
+            index.generation += 1;
             write_index(ctx, &index)?;
         }
         return Ok(None);
@@ -739,6 +783,9 @@ fn sync_live(ctx: &Context) -> Result<Option<String>> {
     let now = now_millis();
     let id = upsert(&mut index, parsed.clone(), now, false);
     save_credentials(ctx, &id, &parsed.bytes)?;
+    if index.active_account_id.as_deref() != Some(id.as_str()) {
+        index.generation += 1;
+    }
     index.active_account_id = Some(id.clone());
     write_index(ctx, &index)?;
     Ok(Some(id))
@@ -775,6 +822,7 @@ fn build_accounts(index: AccountIndex) -> CodexAccounts {
             .collect(),
         active_account_id: active_id,
         quota,
+        generation: index.generation,
     }
 }
 
@@ -789,7 +837,12 @@ fn normalize_quota(quota: &mut CodexQuota) {
 }
 
 pub(crate) fn accounts(ctx: &Context) -> Result<CodexAccounts> {
-    sync_live(ctx)?;
+    let lock = consistency::lock(ctx)?;
+    accounts_locked(ctx, &lock)
+}
+
+fn accounts_locked(ctx: &Context, lock: &consistency::Guard) -> Result<CodexAccounts> {
+    sync_live(ctx, lock)?;
     Ok(build_accounts(read_index(ctx)?))
 }
 
@@ -797,7 +850,8 @@ pub(crate) fn accounts(ctx: &Context) -> Result<CodexAccounts> {
 /// A native export accepts API keys; the interoperable OAuth formats require a
 /// refresh token so an imported login can actually be renewed.
 pub(crate) fn export_account(ctx: &Context, id: &str, format: &str) -> Result<String> {
-    sync_live(ctx)?;
+    let lock = consistency::lock(ctx)?;
+    sync_live(ctx, &lock)?;
     let index = read_index(ctx)?;
     let account = index
         .accounts
@@ -854,7 +908,8 @@ pub(crate) fn import_account(
     contents: Option<String>,
     activate: bool,
 ) -> Result<CodexAccounts> {
-    sync_live(ctx)?;
+    let lock = consistency::lock(ctx)?;
+    sync_live(ctx, &lock)?;
     let raw = match contents {
         Some(contents) => contents,
         None => fs::read_to_string(auth_path(ctx)).map_err(|error| {
@@ -897,9 +952,9 @@ pub(crate) fn import_account(
         return Err(error);
     }
     if activate && let Some(id) = imported_ids.first() {
-        switch_account(ctx, id)?;
+        return switch_locked(ctx, &lock, id);
     }
-    accounts(ctx)
+    accounts_locked(ctx, &lock)
 }
 
 fn rollback_import_credentials(
@@ -930,7 +985,17 @@ fn restore_credentials(path: &Path, previous: Option<&[u8]>) -> Result<()> {
 }
 
 pub(crate) fn switch_account(ctx: &Context, id: &str) -> Result<CodexAccounts> {
-    sync_live(ctx)?;
+    let lock = consistency::lock(ctx)?;
+    switch_locked(ctx, &lock, id)
+}
+
+/// Save the outgoing login (`sync_live`), validate the destination, write
+/// it to `auth.json`, read the native identity back, and only then publish
+/// the new active account. A failure before publication restores the
+/// previous `auth.json`; an abrupt exit after the write leaves `auth.json`
+/// as the durable record, which the next `sync_live` adopts.
+fn switch_locked(ctx: &Context, lock: &consistency::Guard, id: &str) -> Result<CodexAccounts> {
+    sync_live(ctx, lock)?;
     let mut index = read_index(ctx)?;
     let account = index
         .accounts
@@ -960,19 +1025,28 @@ pub(crate) fn switch_account(ctx: &Context, id: &str) -> Result<CodexAccounts> {
             "Codex did not read the switched credentials back".into(),
         ));
     }
+    if index.active_account_id.as_deref() != Some(account.id.as_str()) {
+        index.generation += 1;
+    }
     index.active_account_id = Some(account.id.clone());
     if let Some(active) = index.accounts.iter_mut().find(|item| item.id == account.id) {
         active.last_used_at = Some(now_millis());
     }
-    if let Err(error) = write_index(ctx, &index) {
-        let _ = restore_credentials(&path, previous.as_deref());
+    let published = consistency::before_publish().and_then(|()| write_index(ctx, &index));
+    if let Err(error) = published {
+        if let Err(restore) = restore_credentials(&path, previous.as_deref()) {
+            return Err(Error::Internal(format!(
+                "Switching Codex accounts failed ({error}) and the previous sign-in could not be restored ({restore}). Codex is signed in to the new account; Cabin will adopt it the next time it reads the accounts."
+            )));
+        }
         return Err(error);
     }
-    accounts(ctx)
+    accounts_locked(ctx, lock)
 }
 
 pub(crate) fn remove_account(ctx: &Context, id: &str) -> Result<CodexAccounts> {
-    sync_live(ctx)?;
+    let lock = consistency::lock(ctx)?;
+    sync_live(ctx, &lock)?;
     let mut index = read_index(ctx)?;
     if index.active_account_id.as_deref() == Some(id) {
         return Err(Error::Conflict(
@@ -1247,6 +1321,9 @@ fn quota_value(value: &Value, plan_fallback: Option<String>, error: Option<Strin
         reset_credits,
         refreshed_at: now_millis(),
         error,
+        account_id: None,
+        observed_at: None,
+        stale: false,
     }
 }
 
@@ -1258,26 +1335,17 @@ fn account_value(value: &Value) -> (Option<String>, Option<String>) {
     )
 }
 
-fn update_quota(ctx: &Context, quota: CodexQuota, plan: Option<String>) -> Result<()> {
-    let mut index = read_index(ctx)?;
-    let Some(active_id) = index.active_account_id.clone() else {
-        return Ok(());
-    };
-    if let Some(account) = index
-        .accounts
-        .iter_mut()
-        .find(|account| account.id == active_id)
-    {
-        if plan.is_some() {
-            account.plan_type = plan;
-        }
-        account.quota = Some(quota);
-    }
-    write_index(ctx, &index)
+/// One app-server reading: the account it answered for and its limits.
+pub(super) struct Reading {
+    email: Option<String>,
+    plan: Option<String>,
+    quota: CodexQuota,
 }
 
-pub(crate) fn refresh_quota(ctx: &Context) -> Result<CodexAccounts> {
-    sync_live(ctx)?;
+/// Ask Codex's app-server who it is signed in as and what its limits are.
+/// Runs without the account lock; `consistency::commit` decides whether the
+/// answer still belongs to the account the read was scoped to.
+fn read_live(ctx: &Context) -> Result<Reading> {
     let binary = find_binary(ctx, AgentKind::Codex)
         .ok_or_else(|| Error::Unavailable("Codex is not installed".into()))?;
     let responses = app_server_rpc(
@@ -1288,6 +1356,10 @@ pub(crate) fn refresh_quota(ctx: &Context) -> Result<CodexAccounts> {
             ("account/rateLimits/read", json!({})),
         ],
     )?;
+    Ok(reading_from(&responses))
+}
+
+fn reading_from(responses: &[std::result::Result<Value, String>]) -> Reading {
     let (email, plan) = responses
         .first()
         .and_then(|response| response.as_ref().ok())
@@ -1302,21 +1374,31 @@ pub(crate) fn refresh_quota(ctx: &Context) -> Result<CodexAccounts> {
             Some("Codex returned no quota".into()),
         ),
     };
-    if let Some(email) = email {
-        let mut index = read_index(ctx)?;
-        if let Some(active_id) = index.active_account_id.as_deref()
-            && let Some(account) = index
-                .accounts
-                .iter_mut()
-                .find(|account| account.id == active_id)
-        {
-            account.email = Some(email);
+    Reading { email, plan, quota }
+}
+
+/// Read the active account's limits and keep them only if the account,
+/// its identity and the reading's order still hold when the answer arrives.
+pub(crate) fn refresh_quota(ctx: &Context) -> Result<CodexAccounts> {
+    refresh_quota_with(ctx, read_live)
+}
+
+pub(super) fn refresh_quota_with(
+    ctx: &Context,
+    read: impl FnOnce(&Context) -> Result<Reading>,
+) -> Result<CodexAccounts> {
+    let scope = {
+        let lock = consistency::lock(ctx)?;
+        match consistency::capture(ctx, &lock)? {
+            Some(scope) => scope,
+            None => return Ok(build_accounts(read_index(ctx)?)),
         }
-        write_index(ctx, &index)?;
-    }
-    update_quota(ctx, quota, plan)?;
+    };
+    let reading = read(ctx)?;
+    let lock = consistency::lock(ctx)?;
+    let _ = consistency::commit(ctx, &lock, &scope, reading)?;
     // A usage read may refresh the access token and rotate the refresh token.
-    sync_live(ctx)?;
+    sync_live(ctx, &lock)?;
     Ok(build_accounts(read_index(ctx)?))
 }
 
@@ -1324,6 +1406,25 @@ pub(crate) fn use_reset_card(
     ctx: &Context,
     credit_id: &str,
     confirmed: bool,
+) -> Result<CodexResetResult> {
+    use_reset_card_with(ctx, credit_id, confirmed, read_live, |ctx, requests| {
+        let binary = find_binary(ctx, AgentKind::Codex)
+            .ok_or_else(|| Error::Unavailable("Codex is not installed".into()))?;
+        app_server_rpc(ctx, &binary, requests)
+    })
+}
+
+/// The whole operation holds the account lock, so Cabin cannot switch,
+/// import, remove or start a Codex session in the middle of it. The card is
+/// checked on a reading committed for the verified account, the live
+/// sign-in is checked again just before the request, and the request asks
+/// the app-server who it is first.
+pub(super) fn use_reset_card_with(
+    ctx: &Context,
+    credit_id: &str,
+    confirmed: bool,
+    mut read: impl FnMut(&Context) -> Result<Reading>,
+    consume: impl FnOnce(&Context, &[(&str, Value)]) -> Result<Vec<std::result::Result<Value, String>>>,
 ) -> Result<CodexResetResult> {
     if !confirmed {
         return Err(Error::Conflict(
@@ -1334,10 +1435,23 @@ pub(crate) fn use_reset_card(
     if credit_id.is_empty() || credit_id.len() > 512 || credit_id.chars().any(char::is_control) {
         return Err(Error::invalid("Choose a valid Codex reset card"));
     }
-    let accounts = refresh_quota(ctx)?;
-    let quota = accounts
-        .quota
-        .as_ref()
+    let lock = consistency::lock(ctx)?;
+    let scope = consistency::capture(ctx, &lock)?
+        .ok_or_else(|| Error::Unavailable("Sign in to Codex before using a reset card".into()))?;
+    let reading = read(ctx)?;
+    if let consistency::Commit::Superseded(reason) =
+        consistency::commit(ctx, &lock, &scope, reading)?
+    {
+        return Err(Error::Conflict(format!(
+            "The Codex account changed ({reason}); refresh before using a reset card"
+        )));
+    }
+    let index = read_index(ctx)?;
+    let quota = index
+        .accounts
+        .iter()
+        .find(|account| account.id == scope.account_id)
+        .and_then(|account| account.quota.as_ref())
         .ok_or_else(|| Error::Unavailable("Codex did not return a quota reading".into()))?;
     if let Some(error) = &quota.error {
         return Err(Error::Unavailable(error.clone()));
@@ -1351,22 +1465,40 @@ pub(crate) fn use_reset_card(
             "That reset card is no longer available; refresh before trying again".into(),
         ));
     }
-    let binary = find_binary(ctx, AgentKind::Codex)
-        .ok_or_else(|| Error::Unavailable("Codex is not installed".into()))?;
-    let responses = app_server_rpc(
+    let live = read_auth(&auth_path(ctx))?;
+    if live.as_ref().map(|auth| auth.identity.as_str()) != Some(scope.identity.as_str()) {
+        return Err(Error::Conflict(
+            "Codex signed in to another account; refresh before using a reset card".into(),
+        ));
+    }
+    let responses = consume(
         ctx,
-        &binary,
-        &[(
-            "account/rateLimitResetCredit/consume",
-            json!({
-                "creditId": credit_id,
-                "idempotencyKey": uuid::Uuid::new_v4().to_string()
-            }),
-        )],
+        &[
+            ("account/read", json!({"refreshToken": false})),
+            (
+                "account/rateLimitResetCredit/consume",
+                json!({
+                    "creditId": credit_id,
+                    "idempotencyKey": uuid::Uuid::new_v4().to_string()
+                }),
+            ),
+        ],
     )?;
+    let answered = responses
+        .first()
+        .and_then(|response| response.as_ref().ok())
+        .map(account_value)
+        .and_then(|(email, _)| email);
+    if let (Some(answered), Some(expected)) = (answered.as_deref(), scope.email.as_deref())
+        && !answered.eq_ignore_ascii_case(expected)
+    {
+        return Err(Error::Conflict(format!(
+            "Codex answered as {answered} instead of {expected}; the reset request was not attributed. Refresh to see each account's limits."
+        )));
+    }
     let response = responses
         .into_iter()
-        .next()
+        .nth(1)
         .ok_or_else(|| Error::Unavailable("Codex returned no reset result".into()))?
         .map_err(Error::Unavailable)?;
     let outcome = response
@@ -1382,7 +1514,12 @@ pub(crate) fn use_reset_card(
         _ => "Codex returned an unknown reset result.",
     }
     .to_string();
-    let quota = refresh_quota(ctx)?.quota;
+    let after = consistency::capture(ctx, &lock)?;
+    if let Some(after) = after.filter(|after| after.account_id == scope.account_id) {
+        let reading = read(ctx)?;
+        let _ = consistency::commit(ctx, &lock, &after, reading)?;
+    }
+    let quota = build_accounts(read_index(ctx)?).quota;
     Ok(CodexResetResult {
         outcome,
         message,

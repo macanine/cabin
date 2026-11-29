@@ -1,5 +1,4 @@
 import { Button, Select, Switch } from "@mantine/core";
-import { IconCheck } from "@tabler/icons-react";
 import { useEffect, useState } from "react";
 import type { EnvironmentReview, EnvironmentSpec } from "../../services/ipc/generated/core";
 import { environmentIpc } from "../../services/ipc/environment";
@@ -7,7 +6,7 @@ import { networkIpc } from "../../services/ipc/network";
 import { patchState, useApp } from "../../state/store";
 import { uiActions, useUi } from "../../state/ui";
 import { attempt, runOperation } from "../../lib/operations";
-import { SettingGroup, SettingRow } from "../../components/common";
+import { SettingGroup, SettingRow, SettingStatus } from "../../components/common";
 import { SettingsPage } from "../SettingsView";
 import { syncClock } from "../../state/clockSync";
 import { NetworkDashboard } from "../../components/network/NetworkDashboard";
@@ -17,17 +16,11 @@ import { useI18n } from "../../i18n";
 
 const localeLabel = (locale: string | null | undefined) => locale?.split(".")[0].replace("_", "-") ?? "unknown";
 
-/** "Matches exit" / "Differs" for one setting, when the exit is known. */
+/** Only a mismatch with the verified exit matters: the network check fails on it. */
 function MatchPill({ matches }: { matches: boolean | null }) {
   const { t } = useI18n();
-  if (matches == null) return null;
-  return matches ? (
-    <span className="inline-flex items-center gap-1 rounded-full bg-ok/12 px-2 py-0.5 text-xs font-medium text-ok">
-      <IconCheck size={12} stroke={2.5} aria-hidden="true" />{t("network.matchesExit")}
-    </span>
-  ) : (
-    <span className="rounded-full bg-warn/14 px-2 py-0.5 text-xs font-medium text-warn">{t("network.differsExit")}</span>
-  );
+  if (matches !== false) return null;
+  return <SettingStatus tone="warn">{t("network.differsExit")}</SettingStatus>;
 }
 
 /** One region setting: label and match state on the left, its control aligned on the right. */
@@ -50,7 +43,7 @@ function RegionRow({ label, matches, children, footer }: {
           </div>
         )}
       </div>
-      <div className="set-row-control flex w-52 max-w-full items-center justify-end">{children}</div>
+      <div className="set-row-control w-52">{children}</div>
     </div>
   );
 }

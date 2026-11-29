@@ -1,6 +1,5 @@
 import { useAutoRefresh } from "../../lib/useAutoRefresh";
 import { Button } from "@mantine/core";
-import { IconDownload, IconPlayerPlay, IconPlayerStop, IconServer, IconTrash } from "@tabler/icons-react";
 import { useCallback, useEffect, useState } from "react";
 import { CopyDiagnosticsButton, RecoveryPanel } from "../../components/Recovery";
 import { toIpcError } from "../../services/ipc/common";
@@ -12,9 +11,9 @@ import { useApp } from "../../state/store";
 import { attempt } from "../../lib/operations";
 import { uiActions } from "../../state/ui";
 import { reportElapsed } from "../../lib/startReport";
-import { formatBytes, formatDuration, formatInteger } from "../../lib/format";
+import { formatDuration } from "../../lib/format";
 import { machineLabel } from "../../components/MachineGate";
-import { Section, StateIcon } from "../../components/common";
+import { Section, SettingGroup, SettingRow, SettingStatus } from "../../components/common";
 import { StartReportView } from "../../components/StartReportView";
 import { SettingsPage } from "../SettingsView";
 import { useI18n } from "../../i18n";
@@ -81,7 +80,6 @@ export function MachineSettings() {
   const busy = machine.busy != null;
   const running = machine.state === "running";
   const blocking = checks?.value?.some((check) => !check.ok && !check.optional) ?? false;
-  const tone = machine.error ? "bad" : connected && running ? "ok" : busy || running ? "warn" : "";
   const startFailed = start?.state === "failed";
   const recoveryNeeded = machine.error != null || startFailed;
   const cannotReadConfig = installed && inspection != null && !inspection.value;
@@ -89,46 +87,26 @@ export function MachineSettings() {
   // A failure opens on the way out, until a section is chosen.
   const page = chosen ?? (startFailed ? "recovery" : "resources");
 
-  const facts = [
-    installed && machine.cpus != null ? `${formatInteger(machine.cpus)} vCPUs` : null,
-    installed && machine.memoryMb != null ? `${formatBytes(machine.memoryMb * 1024 ** 2)} RAM` : null,
-    installed && machine.diskSize ? `${machine.diskSize.replace(/^([\d.]+)([KMGT])$/i, "$1 $2iB")} disk` : null,
-    machine.display ? "Desktop" : null,
-    machine.browser ? "Chrome" : null,
-    machine.device ? "Device profile" : null,
-  ].filter((fact) => fact != null);
+  const version = machine.guestVersion ? `cabind ${machine.guestVersion}${machine.os ? ` · ${machine.os}` : ""}` : null;
 
   return (
     <SettingsPage title={t("machine.title")}>
-      <section className="mb-4 rounded-[var(--card-radius)] border border-line bg-surface p-5" aria-label={t("machine.title")}>
-        <div className="flex flex-wrap items-center gap-4">
-          <span className={`relative grid size-12 shrink-0 place-items-center rounded-2xl ${tone === "ok" ? "bg-ok/13 text-ok" : tone === "warn" ? "bg-warn/14 text-warn" : tone === "bad" ? "bg-bad/13 text-bad" : "bg-hover text-muted"}`}>
-            <IconServer size={22} />
-            <span className={`absolute -top-0.5 -right-0.5 size-3 rounded-full border-2 border-surface ${tone === "ok" ? "bg-ok" : tone === "warn" ? "bg-warn" : tone === "bad" ? "bg-bad" : "bg-faint"}`} />
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-baseline gap-x-2">
-              <strong className="text-lg font-semibold [overflow-wrap:anywhere]">{machine.hostname ?? "Ubuntu machine"}</strong>
-              <span className="text-md text-muted" role="status">{machineLabel(machine)}</span>
-            </div>
-            {machine.guestVersion && <div className="text-xs text-faint">cabind {machine.guestVersion}{machine.os ? ` · ${machine.os}` : ""}</div>}
-          </div>
+      <SettingGroup>
+        <SettingRow label={machine.hostname ?? "Ubuntu machine"} hint={version}>
+          {/* The state decides which action is offered. */}
+          <SettingStatus tone={machine.error ? "bad" : "muted"}><span role="status">{machineLabel(machine)}</span></SettingStatus>
           {!installed ? (
-            <Button leftSection={<IconDownload size={14} />} onClick={() => uiActions.navigate({ kind: "install" })}>
+            <Button size="xs" onClick={() => uiActions.navigate({ kind: "install" })}>
               {busy ? t("gate.showProgress") : `${t("common.install")}…`}
             </Button>
           ) : running ? (
-            <Button variant="default" leftSection={<IconPlayerStop size={14} />} loading={busy} disabled={busy} onClick={() => attempt(machineIpc.stop())}>{t("common.stop")}</Button>
+            <Button size="xs" variant="default" loading={busy} disabled={busy} onClick={() => attempt(machineIpc.stop())}>{t("common.stop")}</Button>
           ) : (
-            <Button leftSection={<IconPlayerPlay size={14} />} loading={busy} disabled={busy || cannotReadConfig} onClick={() => attempt(machineIpc.start())}>{t("common.start")}</Button>
+            <Button size="xs" loading={busy} disabled={busy || cannotReadConfig} onClick={() => attempt(machineIpc.start())}>{t("common.start")}</Button>
           )}
-        </div>
-        {facts.length > 0 && (
-          <div className="mt-4 flex flex-wrap gap-1.5">
-            {facts.map((fact) => <span key={fact} className="rounded-full bg-hover px-2.5 py-1 text-xs font-medium text-muted">{fact}</span>)}
-          </div>
-        )}
-      </section>
+        </SettingRow>
+      </SettingGroup>
+      <div className="mb-4" />
 
       {machine.error && <RecoveryPanel compact message={machine.error} />}
       <nav className="mb-4 flex flex-wrap gap-x-[18px] border-b border-line" aria-label={t("machine.title")}>
@@ -162,8 +140,13 @@ export function MachineSettings() {
           <summary>{t("machine.thisComputer")}</summary>
           {checks?.value?.length ? <ul className="machine-findings">
             {checks.value.map((check) => <li key={check.id}>
-              <StateIcon tone={check.ok ? "ok" : check.optional ? "skipped" : "bad"} />
-              <div><div>{check.label}</div><div className="muted fs-12">{check.detail}</div></div>
+              <div>
+                <div className="flex flex-wrap items-baseline gap-2">
+                  {check.label}
+                  {!check.ok && <SettingStatus tone={check.optional ? "muted" : "bad"}>{check.optional ? "Optional" : "Needs a fix"}</SettingStatus>}
+                </div>
+                <div className="muted fs-12">{check.detail}</div>
+              </div>
             </li>)}
           </ul> : <p className="muted machine-note">{checks?.error ?? (checks ? t("machine.noChecks") : t("machine.checkingComputer"))}</p>}
         </details>
@@ -182,7 +165,7 @@ export function MachineSettings() {
             <strong>{t("machine.eraseTitle")}</strong>
             <div className="text-sm text-muted">{t("machine.eraseHint")}</div>
           </div>
-          <Button variant="light" color="red" leftSection={<IconTrash size={14} />} disabled={busy} onClick={() => void destroy()}>{t("machine.eraseBtn")}</Button>
+          <Button variant="light" color="red" disabled={busy} onClick={() => void destroy()}>{t("machine.eraseBtn")}</Button>
         </div>
       </Section>}
       </>}

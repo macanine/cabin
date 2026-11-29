@@ -1,15 +1,6 @@
-import { ActionIcon, Badge, Button, Loader, Switch, TextInput, Tooltip } from "@mantine/core";
-import {
-  IconCheck,
-  IconCopy,
-  IconFolderPlus,
-  IconRefresh,
-  IconTerminal2,
-  IconTrash,
-  IconUnlink,
-} from "@tabler/icons-react";
+import { Button, Loader, Switch, TextInput } from "@mantine/core";
 import { type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useState } from "react";
-import { SettingGroup, SettingRow } from "../../components/common";
+import { SettingGroup, SettingRow, SettingStatus } from "../../components/common";
 import { useI18n } from "../../i18n";
 import { attempt } from "../../lib/operations";
 import { useAutoRefresh } from "../../lib/useAutoRefresh";
@@ -46,7 +37,6 @@ function CopySnippet({ label, code, hint }: { label: string; code: string; hint?
         <Button
           size="compact-xs"
           variant="default"
-          leftSection={copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
           onClick={() => void copy()}
         >
           {copied ? t("common.copied") : t("common.copy")}
@@ -59,20 +49,21 @@ function CopySnippet({ label, code, hint }: { label: string; code: string; hint?
   );
 }
 
-const LAUNCHER_COLOR: Record<LauncherState, string> = {
-  installed: "green",
-  notInstalled: "gray",
-  conflict: "yellow",
-  outdated: "yellow",
-  unsupported: "gray",
+/** States the user has to act on; the rest are shown as quiet text. */
+const LAUNCHER_WARN: Record<LauncherState, boolean> = {
+  installed: false,
+  notInstalled: false,
+  conflict: true,
+  outdated: true,
+  unsupported: false,
 };
 
-const CHANNEL_COLOR: Record<NativeChannelState, string> = {
-  ready: "green",
-  needsRestart: "yellow",
-  vmStopped: "gray",
-  disabled: "gray",
-  unsupported: "gray",
+const CHANNEL_WARN: Record<NativeChannelState, boolean> = {
+  ready: false,
+  needsRestart: true,
+  vmStopped: false,
+  disabled: false,
+  unsupported: false,
 };
 
 export function HostCliSettings() {
@@ -237,51 +228,35 @@ export function HostCliSettings() {
 
       {status && hero && (
         <>
-          <section className="mb-4 rounded-[var(--card-radius)] border border-line bg-surface p-5" aria-label={t("cli.heroTitle")}>
-            <div className="flex flex-wrap items-center gap-4">
-              <span className={`relative grid size-11 shrink-0 place-items-center rounded-2xl ${hero.tone === "ok" ? "bg-ok/13 text-ok" : hero.tone === "warn" ? "bg-warn/14 text-warn" : "bg-hover text-muted"}`}>
-                <IconTerminal2 size={21} />
-                <span className={`absolute -top-0.5 -right-0.5 size-2.5 rounded-full border-2 border-surface ${hero.tone === "ok" ? "bg-ok" : hero.tone === "warn" ? "bg-warn" : "bg-faint"}${status.activeProjectId ? " live-dot" : ""}`} />
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <strong className="text-[15px] font-semibold text-fg">{t("cli.heroTitle")}</strong>
-                  <Badge size="xs" variant="light" color={hero.tone === "ok" ? "green" : hero.tone === "warn" ? "yellow" : "gray"}>
-                    {hero.badge}
-                  </Badge>
-                </div>
-                <div className="mt-0.5 text-xs text-muted">{hero.desc}</div>
-              </div>
-              {status.supported && status.config.enabled && (
-                status.launcherState === "notInstalled" || status.launcherState === "outdated" ? (
-                  <Button size="xs" loading={busy === "install"} disabled={busy != null} onClick={() => void installLauncher(false)}>
-                    {status.launcherState === "outdated" ? t("cli.action.repair") : t("cli.action.install")}
-                  </Button>
-                ) : status.launcherState === "conflict" ? (
-                  <Button size="xs" color="yellow" variant="light" loading={busy === "install"} disabled={busy != null} onClick={() => void installLauncher(true)}>
-                    {t("cli.action.replace")}
-                  </Button>
-                ) : status.channelState === "vmStopped" || status.channelState === "needsRestart" ? (
-                  <Button size="xs" variant="default" onClick={() => uiActions.navigate({ kind: "settings", tab: "machine" })}>
-                    {t("cli.action.openMachine")}
-                  </Button>
-                ) : status.channelState === "ready" ? (
-                  <Button
-                    size="xs"
-                    variant="default"
-                    leftSection={<IconRefresh size={13} />}
-                    loading={busy === "repair"}
-                    disabled={busy != null}
-                    onClick={() => void repairChannels()}
-                  >
-                    {t("cli.action.restartChannels")}
-                  </Button>
-                ) : null
-              )}
-            </div>
-          </section>
-
           <SettingGroup title={t("cli.launcherGroup")}>
+            <SettingRow label={t("cli.heroTitle")} hint={hero.desc}>
+              {hero.tone === "warn" && <SettingStatus tone="warn">{hero.badge}</SettingStatus>}
+            {status.supported && status.config.enabled && (
+              status.launcherState === "notInstalled" || status.launcherState === "outdated" ? (
+                <Button size="xs" loading={busy === "install"} disabled={busy != null} onClick={() => void installLauncher(false)}>
+                  {status.launcherState === "outdated" ? t("cli.action.repair") : t("cli.action.install")}
+                </Button>
+              ) : status.launcherState === "conflict" ? (
+                <Button size="xs" color="yellow" variant="light" loading={busy === "install"} disabled={busy != null} onClick={() => void installLauncher(true)}>
+                  {t("cli.action.replace")}
+                </Button>
+              ) : status.channelState === "vmStopped" || status.channelState === "needsRestart" ? (
+                <Button size="xs" variant="default" onClick={() => uiActions.navigate({ kind: "settings", tab: "machine" })}>
+                  {t("cli.action.openMachine")}
+                </Button>
+              ) : status.channelState === "ready" ? (
+                <Button
+                  size="xs"
+                  variant="default"
+                  loading={busy === "repair"}
+                  disabled={busy != null}
+                  onClick={() => void repairChannels()}
+                >
+                  {t("cli.action.restartChannels")}
+                </Button>
+              ) : null
+            )}
+            </SettingRow>
             <SettingRow label={t("cli.enabled")} hint={t("cli.enabledHint")}>
               <Switch
                 size="sm"
@@ -297,31 +272,26 @@ export function HostCliSettings() {
               hint={status.launcherDetail ?? t("cli.commandPathHint")}
             >
               <div className="flex flex-wrap items-center justify-end gap-1.5">
-                <Badge size="xs" variant="light" color={LAUNCHER_COLOR[status.launcherState]}>
+                <SettingStatus tone={LAUNCHER_WARN[status.launcherState] ? "warn" : "muted"}>
                   {launcherLabel(status.launcherState)}
-                </Badge>
+                </SettingStatus>
                 <code className="selectable max-w-[260px] truncate rounded-md bg-hover px-2 py-1 font-mono text-xs text-fg" title={status.launcherPath}>
                   {status.launcherPath}
                 </code>
-                <Tooltip label={t("common.copy")}>
-                  <ActionIcon size="sm" variant="subtle" color="gray" aria-label={t("common.copy")} onClick={() => void copyInline(status.launcherPath)}>
-                    <IconCopy size={14} />
-                  </ActionIcon>
-                </Tooltip>
+                <Button size="compact-xs" variant="default" onClick={() => void copyInline(status.launcherPath)}>
+                  {t("common.copy")}
+                </Button>
                 {status.supported && (status.launcherState === "installed" || status.launcherState === "outdated") && (
-                  <Tooltip label={t("cli.action.uninstall")}>
-                    <ActionIcon
-                      size="sm"
-                      variant="subtle"
-                      color="red"
-                      aria-label={t("cli.action.uninstall")}
-                      loading={busy === "uninstall"}
-                      disabled={busy != null}
-                      onClick={() => void uninstallLauncher()}
-                    >
-                      <IconTrash size={14} />
-                    </ActionIcon>
-                  </Tooltip>
+                  <Button
+                    size="compact-xs"
+                    variant="subtle"
+                    color="red"
+                    loading={busy === "uninstall"}
+                    disabled={busy != null}
+                    onClick={() => void uninstallLauncher()}
+                  >
+                    {t("cli.action.uninstall")}
+                  </Button>
                 )}
               </div>
             </SettingRow>
@@ -349,9 +319,9 @@ export function HostCliSettings() {
                   ? t("cli.shellPathHintOk", { dir: status.launcherDir, shell: status.shellName })
                   : t("cli.shellPathHintMissing", { dir: status.launcherDir, shell: status.shellName })}
               >
-                <Badge size="xs" variant="light" color={status.inPath ? "green" : "yellow"}>
+                <SettingStatus tone={status.inPath ? "muted" : "warn"}>
                   {status.inPath ? t("cli.inPath") : t("cli.notInPath")}
-                </Badge>
+                </SettingStatus>
               </SettingRow>
             )}
 
@@ -364,9 +334,9 @@ export function HostCliSettings() {
             )}
 
             <SettingRow label={t("cli.channels")} hint={t("cli.channelsHint")}>
-              <Badge size="xs" variant="light" color={CHANNEL_COLOR[status.channelState]}>
+              <SettingStatus tone={CHANNEL_WARN[status.channelState] ? "warn" : "muted"}>
                 {channelLabel(status.channelState)}
-              </Badge>
+              </SettingStatus>
             </SettingRow>
           </SettingGroup>
 
@@ -409,7 +379,6 @@ export function HostCliSettings() {
                 <Button
                   size="xs"
                   variant="default"
-                  leftSection={<IconFolderPlus size={14} />}
                   loading={busy === "bind"}
                   disabled={disabled}
                   onClick={() => void bindFolder()}
@@ -421,22 +390,16 @@ export function HostCliSettings() {
             {bindings.map((binding) => (
               <div key={binding.id} className="set-row">
                 <div className="set-row-copy min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-baseline gap-2">
                     <strong>{binding.name}</strong>
-                    <Badge size="xs" variant="light" color={binding.mode === "twoWay" ? "blue" : "gray"}>
+                    <SettingStatus>
                       {binding.mode === "twoWay"
                         ? t("cli.bindingModeTwoWay")
                         : t("cli.bindingModeOther", { mode: binding.mode })}
-                    </Badge>
-                    {binding.activeSession && (
-                      <Badge size="xs" variant="light" color="green">
-                        {t("cli.bindingActive")}
-                      </Badge>
-                    )}
+                      {binding.activeSession ? ` · ${t("cli.bindingActive")}` : ""}
+                    </SettingStatus>
                     {binding.conflicts > 0 && (
-                      <Badge size="xs" variant="light" color="yellow">
-                        {t("cli.bindingConflicts", { count: binding.conflicts })}
-                      </Badge>
+                      <SettingStatus tone="warn">{t("cli.bindingConflicts", { count: binding.conflicts })}</SettingStatus>
                     )}
                   </div>
                   <span className="font-mono text-xs [overflow-wrap:anywhere]">
@@ -447,7 +410,6 @@ export function HostCliSettings() {
                   size="compact-xs"
                   variant="subtle"
                   color="gray"
-                  leftSection={<IconUnlink size={13} />}
                   loading={busy === `unbind:${binding.id}`}
                   disabled={busy != null || binding.activeSession}
                   onClick={() => void unbindFolder(binding.id, binding.name)}

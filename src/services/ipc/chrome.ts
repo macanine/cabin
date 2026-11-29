@@ -1,5 +1,6 @@
 import { invokeIpc, invokeTask } from "./common";
 import type { BrowserEnvironmentView, BrowserSettings } from "./generated/core";
+import type { ChromeRecovery } from "../../lib/chromeRecovery";
 
 export type { BrowserEnvironmentView, BrowserSettings };
 
@@ -12,6 +13,8 @@ export interface ChromeStatus {
   displayProtocols: DisplayProtocol[];
   canEnableSpice: boolean;
   install: ChromeInstallLog | null;
+  /** A Chrome install or repair journal that has not finished. */
+  recovery: ChromeRecovery | null;
 }
 
 export interface ChromeInstallLog {
@@ -44,6 +47,8 @@ export type NativeDisplayRequest =
 export const chromeIpc = {
   status: () => invokeIpc<ChromeStatus>("chrome_status"),
   install: () => invokeTask<void>("chrome_install"),
+  /** Finish or undo an interrupted install or repair. */
+  recover: () => invokeTask<void>("chrome_recover"),
   open: (url = "about:blank") => invokeIpc<void>("chrome_open", { url }),
   stop: () => invokeIpc<void>("chrome_stop"),
   paste: (text: string) => invokeIpc<void>("chrome_paste", { text }),

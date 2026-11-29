@@ -1,9 +1,6 @@
-import { ActionIcon, Badge, Button, TextInput, Tooltip } from "@mantine/core";
-import {
-  IconCheck, IconCopy, IconKey, IconNetwork, IconPlugConnected, IconServer, IconShieldLock, IconTerminal2,
-} from "@tabler/icons-react";
+import { Button, TextInput } from "@mantine/core";
 import { useEffect, useState } from "react";
-import { SettingGroup, SettingRow } from "../../components/common";
+import { SettingGroup, SettingRow, SettingStatus } from "../../components/common";
 import { attempt } from "../../lib/operations";
 import { machineIpc } from "../../services/ipc/app";
 import { clipboard } from "../../services/ipc/dialogs";
@@ -60,7 +57,6 @@ function CopySnippet({ label, code, hint }: { label: string; code: string; hint?
         <Button
           size="compact-xs"
           variant="default"
-          leftSection={copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
           onClick={() => void copy()}
         >
           {copied ? t("common.copied") : t("common.copy")}
@@ -101,7 +97,10 @@ export function RemoteSettings() {
   const keyPath = details?.instancePath ? joinHostPath(details.instancePath, "id_ed25519") : "~/.cabin/instances/dev/id_ed25519";
   const safeAlias = alias.trim().replace(/\s+/g, "-") || "cabin";
 
-  const sshCommand = `ssh -i "${keyPath}" -p ${port} ${user}@${host}`;
+  const knownHosts = details?.instancePath ? joinHostPath(details.instancePath, "known_hosts") : "~/.cabin/instances/dev/known_hosts";
+  const hostAlias = `cabin-${details?.instancePath.split(/[\\/]/).filter(Boolean).pop() ?? "agent"}`;
+  // The machine's host key is pinned in Cabin's own known_hosts file.
+  const sshCommand = `ssh -i "${keyPath}" -o HostKeyAlias=${hostAlias} -o UserKnownHostsFile="${knownHosts}" -p ${port} ${user}@${host}`;
   const sshConfig = [
     `Host ${safeAlias}`,
     `  HostName ${host}`,
@@ -109,7 +108,9 @@ export function RemoteSettings() {
     `  User ${user}`,
     `  IdentityFile "${keyPath}"`,
     `  IdentitiesOnly yes`,
-    `  StrictHostKeyChecking accept-new`,
+    `  HostKeyAlias ${hostAlias}`,
+    `  UserKnownHostsFile "${knownHosts}"`,
+    `  StrictHostKeyChecking yes`,
   ].join("\n");
 
   function saveAlias(next: string) {
@@ -127,62 +128,38 @@ export function RemoteSettings() {
 
   return (
     <SettingsPage title={t("remote.title")} subtitle={t("remote.subtitle")}>
-      <section className="mb-4 rounded-[var(--card-radius)] border border-line bg-surface p-5" aria-label={t("remote.sshRelay")}>
-        <div className="flex flex-wrap items-center gap-4">
-          <span className={`relative grid size-11 shrink-0 place-items-center rounded-2xl ${connected ? "bg-ok/13 text-ok" : running ? "bg-warn/14 text-warn" : "bg-hover text-muted"}`}>
-            <IconTerminal2 size={21} />
-            <span className={`absolute -top-0.5 -right-0.5 size-2.5 rounded-full border-2 border-surface ${connected ? "bg-ok" : running ? "bg-warn" : "bg-faint"}`} />
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <strong className="text-[15px] font-semibold text-fg">{t("remote.sshRelay")}</strong>
-              <Badge size="xs" variant="light" color={connected ? "green" : running ? "yellow" : "gray"}>
-                {connected ? t("remote.listening") : running ? t("remote.starting") : installed ? t("remote.stopped") : t("remote.notInstalled")}
-              </Badge>
-            </div>
-            <div className="mt-0.5 text-xs text-muted">
-              {connected
-                ? t("remote.listeningDesc", { host, port })
-                : t("remote.stoppedDesc")}
-            </div>
-          </div>
+      <SettingGroup title={t("remote.sshEndpointGroup")}>
+        <SettingRow
+          label={t("remote.sshRelay")}
+          hint={connected ? t("remote.listeningDesc", { host, port }) : t("remote.stoppedDesc")}
+        >
+          {!connected && (
+            <SettingStatus tone={installed ? "warn" : "muted"}>
+              {running ? t("remote.starting") : installed ? t("remote.stopped") : t("remote.notInstalled")}
+            </SettingStatus>
+          )}
           {!running && installed && (
             <Button size="xs" variant="default" onClick={() => uiActions.navigate({ kind: "settings", tab: "machine" })}>
               {t("remote.openMachine")}
             </Button>
           )}
-        </div>
-      </section>
-
-      <SettingGroup title={t("remote.sshEndpointGroup")}>
+        </SettingRow>
         <SettingRow label={t("remote.endpoint")} hint={t("remote.endpointHint")}>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2">
             <code className="selectable rounded-md bg-hover px-2 py-1 font-mono text-xs text-fg">{host}:{port}</code>
-            <Tooltip label={t("common.copy")}>
-              <ActionIcon size="sm" variant="subtle" color="gray" aria-label={t("common.copy")} onClick={() => void copyInline(`${host}:${port}`)}>
-                <IconCopy size={14} />
-              </ActionIcon>
-            </Tooltip>
+            <Button size="compact-xs" variant="default" onClick={() => void copyInline(`${host}:${port}`)}>{t("common.copy")}</Button>
           </div>
         </SettingRow>
         <SettingRow label={t("remote.username")} hint={t("remote.usernameHint")}>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-2">
             <code className="selectable rounded-md bg-hover px-2 py-1 font-mono text-xs text-fg">{user}</code>
-            <Tooltip label={t("common.copy")}>
-              <ActionIcon size="sm" variant="subtle" color="gray" aria-label={t("common.copy")} onClick={() => void copyInline(user)}>
-                <IconCopy size={14} />
-              </ActionIcon>
-            </Tooltip>
+            <Button size="compact-xs" variant="default" onClick={() => void copyInline(user)}>{t("common.copy")}</Button>
           </div>
         </SettingRow>
         <SettingRow label={t("remote.identityKey")} hint={t("remote.identityKeyHint")}>
-          <div className="flex max-w-[360px] items-center gap-1.5">
+          <div className="flex max-w-[360px] items-center gap-2">
             <code className="selectable truncate rounded-md bg-hover px-2 py-1 font-mono text-xs text-muted" title={keyPath}>{keyPath}</code>
-            <Tooltip label={t("common.copy")}>
-              <ActionIcon size="sm" variant="subtle" color="gray" aria-label={t("common.copy")} onClick={() => void copyInline(keyPath)}>
-                <IconCopy size={14} />
-              </ActionIcon>
-            </Tooltip>
+            <Button size="compact-xs" variant="default" onClick={() => void copyInline(keyPath)}>{t("common.copy")}</Button>
           </div>
         </SettingRow>
         <SettingRow label={t("remote.hostAlias")} hint={t("remote.hostAliasHint")}>
@@ -212,34 +189,33 @@ export function RemoteSettings() {
 
       <SettingGroup title={t("remote.privateNetworking")}>
         <SettingRow
-          label={<span className="inline-flex items-center gap-2"><IconShieldLock size={15} className="text-muted" /> {t("remote.wireguard")}</span>}
+          label={t("remote.wireguard")}
           hint={t("remote.wireguardHint")}
         >
-          <Badge size="xs" variant="light" color="gray">{t("common.planned")}</Badge>
+          <SettingStatus>{t("common.planned")}</SettingStatus>
         </SettingRow>
         <SettingRow
-          label={<span className="inline-flex items-center gap-2"><IconNetwork size={15} className="text-muted" /> {t("remote.meshVpn")}</span>}
+          label={t("remote.meshVpn")}
           hint={t("remote.meshVpnHint")}
         >
-          <Badge size="xs" variant="light" color="gray">{t("common.planned")}</Badge>
+          <SettingStatus>{t("common.planned")}</SettingStatus>
         </SettingRow>
         <SettingRow
-          label={<span className="inline-flex items-center gap-2"><IconPlugConnected size={15} className="text-muted" /> {t("remote.lanForward")}</span>}
+          label={t("remote.lanForward")}
           hint={t("remote.lanForwardHint")}
         >
-          <Badge size="xs" variant="light" color="gray">{t("common.planned")}</Badge>
+          <SettingStatus>{t("common.planned")}</SettingStatus>
         </SettingRow>
         <SettingRow
-          label={<span className="inline-flex items-center gap-2"><IconKey size={15} className="text-muted" /> {t("remote.authKeys")}</span>}
+          label={t("remote.authKeys")}
           hint={t("remote.authKeysHint")}
         >
-          <Badge size="xs" variant="light" color="gray">{t("common.planned")}</Badge>
+          <SettingStatus>{t("common.planned")}</SettingStatus>
         </SettingRow>
       </SettingGroup>
 
       {details?.networkMode && (
-        <div className="mt-2 flex items-center gap-2 text-xs text-faint">
-          <IconServer size={13} />
+        <div className="mt-2 px-1 text-xs text-faint">
           <span>{t("remote.vmNetworkMode")}: <span className="font-mono">{details.networkMode}</span></span>
         </div>
       )}

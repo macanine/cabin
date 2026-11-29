@@ -266,6 +266,7 @@ export const featuresZhCN = {
   "quota.readingLimits": "正在读取实时额度…",
   "quota.signInForLimits": "登录订阅账号后即可查看 5 小时与 7 天实时额度及配速。",
   "quota.noRollingWindow": "按服务商 API 或 CLI 原生方式计费，无 5h / 7d 滚动窗口。",
+  "quota.staleReading": "显示 {time} 的读数。最近一次读取失败：{error}",
   "quota.noPlanWindows": "当前套餐未上报 5 小时或 7 天滚动额度窗口。",
   "quota.liveStripTitle": "实时套餐窗口（5h / 7d）",
   "quota.openPacing": "查看配速总览",

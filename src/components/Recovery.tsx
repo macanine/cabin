@@ -1,5 +1,5 @@
-import { Button } from "@mantine/core";
-import { IconAlertTriangle, IconCopy, IconPlugConnected, IconRefresh } from "@tabler/icons-react";
+import { Button, Modal, Textarea } from "@mantine/core";
+import { IconAlertTriangle, IconPlugConnected, IconRefresh } from "@tabler/icons-react";
 import { useState } from "react";
 import { machineIpc } from "../services/ipc/app";
 import { networkIpc } from "../services/ipc/network";
@@ -15,22 +15,43 @@ export function CopyDiagnosticsButton({ installError = null, installOptions }: {
 }) {
   const machine = useApp((state) => state.machine);
   const steps = useApp((state) => state.install);
-  const [copying, setCopying] = useState(false);
+  const [loading, setLoading] = useState(false);
+  // The report is shown before anything leaves this computer, and can be edited.
+  const [preview, setPreview] = useState<string | null>(null);
 
-  async function copy() {
-    setCopying(true);
+  async function open() {
+    setLoading(true);
     try {
       const size = diskGb(installOptions?.diskSize ?? machine?.diskSize) ?? 20;
       const memory = installOptions?.memoryMb ?? machine?.memoryMb ?? 4096;
       const report = steps.filter((step) => step.state !== "satisfied" && step.state !== "needed");
-      await attempt(machineIpc.diagnostics(size, memory, report, installError, installOptions?.username ?? null)
-        .then(clipboard.write), "Diagnostics copied");
+      const text = await attempt(machineIpc.diagnostics(size, memory, report, installError, installOptions?.username ?? null));
+      if (text != null) setPreview(text);
     } finally {
-      setCopying(false);
+      setLoading(false);
     }
   }
 
-  return <Button size="xs" variant="default" leftSection={<IconCopy size={14} aria-hidden />} loading={copying} onClick={() => void copy()}>Copy diagnostics</Button>;
+  async function copy() {
+    if (preview == null) return;
+    if (await attempt(clipboard.write(preview), "Diagnostics copied")) setPreview(null);
+  }
+
+  return <>
+    <Button size="xs" variant="default" loading={loading} onClick={() => void open()}>Preview diagnostics</Button>
+    <Modal opened={preview != null} onClose={() => setPreview(null)} title="Diagnostics" size="xl">
+      <p className="m-0 mb-3 text-sm text-muted">
+        This is everything that will be copied. Local paths, account names and known secrets are already replaced.
+        Remove anything else you do not want to share before you copy it.
+      </p>
+      <Textarea aria-label="Diagnostics report" value={preview ?? ""} onChange={(event) => setPreview(event.currentTarget.value)}
+        autosize minRows={12} maxRows={22} styles={{ input: { fontFamily: "var(--font-mono, monospace)", fontSize: 12 } }} />
+      <div className="mt-3 flex justify-end gap-2">
+        <Button variant="default" onClick={() => setPreview(null)}>Cancel</Button>
+        <Button onClick={() => void copy()}>Copy to clipboard</Button>
+      </div>
+    </Modal>
+  </>;
 }
 
 /** Stop, then start: the machine keeps its disk; sessions resume after. */

@@ -1,8 +1,12 @@
-//! A disposable VM exercises in-place Chrome setup and a failed setup that puts the settings back.
+//! A disposable VM exercises the Chrome transaction: a failure after real
+//! guest mutation, an abrupt exit with the candidate still running, a
+//! successful retry, and a failed repair over a working install.
 //! Set CABIN_TEST_IMAGE, CABIN_TEST_ENGINE_HOME and CABIN_TEST_AGENTD.
 //! Run cargo test --test chrome_vm_live -- --ignored --nocapture.
 #![cfg(target_os = "macos")]
 
+#[allow(dead_code)] // The shared helpers serve several suites.
+mod support;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -108,13 +112,12 @@ impl VncStream {
 
 #[test]
 #[ignore = "boots a disposable VM and downloads Chrome and desktop packages"]
-fn chrome_setup_installs_in_place_and_reverts_settings_on_failure() {
+fn chrome_setup_is_failure_atomic_and_recovers_after_an_abrupt_exit() {
     let image = PathBuf::from(std::env::var_os("CABIN_TEST_IMAGE").expect("set CABIN_TEST_IMAGE"));
     let engine_home = PathBuf::from(
         std::env::var_os("CABIN_TEST_ENGINE_HOME").expect("set CABIN_TEST_ENGINE_HOME"),
     );
-    let agentd =
-        PathBuf::from(std::env::var_os("CABIN_TEST_AGENTD").expect("set CABIN_TEST_AGENTD"));
+    let agentd = support::agentd_under_test();
     let path = std::env::temp_dir().join(format!("chrome-live-{}", std::process::id()));
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -159,8 +162,9 @@ fn chrome_setup_installs_in_place_and_reverts_settings_on_failure() {
     std::fs::create_dir_all(engine_path.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(vm_core::qemu_engine::root(&engine_home), engine_path).unwrap();
     let engine = vm_core::qemu_engine::require(&path).unwrap();
+    // Cabin's layout: a standalone qcow2 (the transaction requires it).
     run(Command::new(&engine.qemu_img)
-        .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
+        .args(["convert", "-O", "qcow2"])
         .arg(image)
         .arg(cfg.disk_path()));
     run(Command::new(&engine.qemu_img)
@@ -179,20 +183,57 @@ fn chrome_setup_installs_in_place_and_reverts_settings_on_failure() {
     let (code, out) = runtime.ssh_capture("sudo -n cloud-init status --wait --long && sudo -n timedatectl set-timezone Asia/Tokyo && cp /etc/default/locale /home/dev/locale-before && printf before > /home/dev/before-chrome-test", Duration::from_secs(300));
     assert_eq!(code, 0, "{out}");
 
-    // A failed apt install keeps the guest's data and puts the machine's
-    // settings back (setup runs in place; there is no disk snapshot).
+    use vm_core::chrome_recovery::{self as recovery, FaultKind, FaultPoint};
+    let records = |cfg: &Config| -> Vec<Option<Vec<u8>>> {
+        recovery::record_paths(cfg)
+            .iter()
+            .map(|path| std::fs::read(path).ok())
+            .collect()
+    };
+    let untouched = "test \"$(cat /home/dev/before-chrome-test)\" = before && ! command -v google-chrome-stable && ! test -e /etc/systemd/system/sway-autologin.service";
+    let before_records = records(&cfg);
+
+    // A failure after real guest mutation (apt has run) discards it all.
     let mut bad = cfg.clone();
     bad.desktop_extra_packages
         .push("cabin-test-package-that-does-not-exist".into());
     let error = vm_core::chrome_feature::install(&bad, &agentd)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("put back"), "{error}");
-    let reverted = vm_core::config::load_instance_config(&root, &path, &cfg.name).unwrap();
-    assert!(!reverted.desktop_chrome && reverted.desktop_env.is_none());
-    let (code, out) =
-        runtime.ssh_capture("cat /home/dev/before-chrome-test", Duration::from_secs(20));
-    assert_eq!(code, 0, "{out}");
+    assert!(
+        error.contains("previous machine state was restored"),
+        "{error}"
+    );
+    assert_eq!(records(&cfg), before_records);
+    assert!(!recovery::dir(&cfg).exists());
+    let (code, out) = runtime.ssh_capture(untouched, Duration::from_secs(20));
+    assert_eq!(code, 0, "the failed install left guest changes: {out}");
+
+    // An abrupt exit after Chrome is installed on the candidate: QEMU keeps
+    // running the candidate; recovery stops it and restores the baseline.
+    recovery::inject_fault(Some((FaultPoint::AfterGuestMutation, FaultKind::Crash)));
+    let error = vm_core::chrome_feature::install(&cfg, &agentd).unwrap_err();
+    assert!(recovery::is_crash(&error), "{error}");
+    assert!(recovery::pending(&cfg));
+    assert!(
+        Runtime::new(&cfg).alive(),
+        "the candidate VM outlives the host"
+    );
+    assert!(matches!(
+        vm_core::chrome_feature::reconcile(&cfg, &agentd).unwrap(),
+        recovery::Outcome::RolledBack(recovery::Kind::Install)
+    ));
+    assert!(!Runtime::new(&cfg).alive());
+    assert_eq!(records(&cfg), before_records);
+    assert!(matches!(
+        vm_core::chrome_feature::reconcile(&cfg, &agentd).unwrap(),
+        recovery::Outcome::Clean
+    ));
+    runtime
+        .start(&log, Boot::new(Duration::from_secs(240)))
+        .unwrap();
+    let (code, out) = runtime.ssh_capture(untouched, Duration::from_secs(20));
+    assert_eq!(code, 0, "recovery left guest changes: {out}");
 
     vm_core::chrome_feature::install(&cfg, &agentd).unwrap_or_else(|error| {
         panic!("Chrome setup failed: {error}\nlogs in {}", path.display());
@@ -301,6 +342,27 @@ fn chrome_setup_installs_in_place_and_reverts_settings_on_failure() {
     let (code, out) = runtime.ssh_capture("test \"$(cat /home/dev/before-chrome-test)\" = before && test \"$(timedatectl show -p Timezone --value)\" = Asia/Tokyo && cmp /etc/default/locale /home/dev/locale-before && google-chrome-stable --version && printf after > /home/dev/after-chrome-test", Duration::from_secs(30));
     assert_eq!(code, 0, "{out}");
     vm_core::chrome_viewer::stop(&configured).unwrap();
+
+    // A failed repair over the working install restores it, including the
+    // profile and display configuration, and keeps data written after it.
+    let working_records = records(&configured);
+    recovery::inject_fault(Some((FaultPoint::AfterVerification, FaultKind::Fail)));
+    let error = vm_core::chrome_feature::install(&configured, &agentd)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("previous machine state was restored"),
+        "{error}"
+    );
+    assert_eq!(records(&configured), working_records);
+    assert!(!recovery::dir(&configured).exists());
+    let (code, out) = runtime.ssh_capture("test \"$(cat /home/dev/after-chrome-test)\" = after && google-chrome-stable --version && test -f /opt/vmctl-fp/config.json", Duration::from_secs(30));
+    assert_eq!(code, 0, "{out}");
+    vm_core::chrome_feature::verify_started(&configured).unwrap();
+    assert_eq!(
+        display(serde_json::json!({"action": "status"}))["width"],
+        baseline["width"]
+    );
 
     vm_core::chrome_feature::enable_spice(&configured, &agentd).unwrap();
     let configured = vm_core::config::load_instance_config(&root, &path, &cfg.name).unwrap();

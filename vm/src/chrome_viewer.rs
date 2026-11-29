@@ -207,6 +207,68 @@ pub fn stop(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Connect to a VNC bridge URL like noVNC does and wait for wayvnc's RFB
+/// greeting, proving the SSH channel and the guest server both work.
+pub fn probe(cfg: &Config, url: &str, timeout: Duration) -> Result<()> {
+    let _ = cfg;
+    let url = url::Url::parse(url).map_err(|error| Error::Message(error.to_string()))?;
+    let host = url.host_str().unwrap_or("127.0.0.1");
+    let port = url
+        .port()
+        .ok_or_else(|| Error::Message("The viewer URL has no port".into()))?;
+    let deadline = Instant::now() + timeout;
+    let mut last = String::from("no response");
+    while Instant::now() < deadline {
+        match probe_once(host, port, url.path(), deadline) {
+            Ok(()) => return Ok(()),
+            Err(error) => last = error.to_string(),
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    message(format!(
+        "The desktop viewer did not reach the guest VNC server: {last}"
+    ))
+}
+
+fn probe_once(host: &str, port: u16, path: &str, deadline: Instant) -> io::Result<()> {
+    let remaining = || {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(50))
+    };
+    let mut socket = TcpStream::connect((host, port))?;
+    socket.set_read_timeout(Some(remaining()))?;
+    write!(
+        socket,
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: Y2FiaW4tdmlld2VyLXByb2Jl\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
+    )?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        socket.read_exact(&mut byte)?;
+        head.push(byte[0]);
+        if head.len() > 4096 {
+            return Err(io::Error::other("oversized handshake"));
+        }
+    }
+    if !head.starts_with(b"HTTP/1.1 101") {
+        return Err(io::Error::other("the bridge refused the WebSocket"));
+    }
+    let mut frame = [0u8; 2];
+    socket.read_exact(&mut frame)?;
+    let length = usize::from(frame[1] & 0x7f);
+    if !(12..=125).contains(&length) {
+        return Err(io::Error::other("unexpected first frame"));
+    }
+    let mut payload = vec![0u8; length];
+    socket.read_exact(&mut payload)?;
+    if !payload.starts_with(b"RFB ") {
+        return Err(io::Error::other("the guest did not send an RFB greeting"));
+    }
+    let _ = socket.shutdown(Shutdown::Both);
+    Ok(())
+}
+
 struct Peer {
     client: TcpStream,
     closed: AtomicBool,

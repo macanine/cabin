@@ -49,8 +49,26 @@ grantedAt: number | null,
  * Unix milliseconds (normalized at the Codex boundary).
  */
 expiresAt: number | null, title: string | null, description: string | null, };
-export type CodexQuota = { planType: string | null, ordinaryUsageAllowed: boolean | null, spendControlReached: boolean | null, rateLimitReachedType: string | null, windows: Array<CodexQuotaWindow>, credits: CodexCredits | null, resetCreditCount: number, resetCredits: Array<CodexResetCard>, refreshedAt: number, error: string | null, };
-export type CodexAccounts = { accounts: Array<CodexAccount>, activeAccountId: string | null, quota: CodexQuota | null, };
+export type CodexQuota = { planType: string | null, ordinaryUsageAllowed: boolean | null, spendControlReached: boolean | null, rateLimitReachedType: string | null, windows: Array<CodexQuotaWindow>, credits: CodexCredits | null, resetCreditCount: number, resetCredits: Array<CodexResetCard>, refreshedAt: number, error: string | null,
+/**
+ * The saved account this reading belongs to (verified when it was kept).
+ */
+accountId: string | null,
+/**
+ * Unix ms when the windows shown were read; older than `refreshedAt`
+ * when the last read failed and the last good reading is kept.
+ */
+observedAt: number | null,
+/**
+ * The windows are the last good reading; the latest read failed.
+ */
+stale: boolean, };
+export type CodexAccounts = { accounts: Array<CodexAccount>, activeAccountId: string | null, quota: CodexQuota | null,
+/**
+ * Changes whenever the active identity does; a response with an older
+ * generation than one already shown is superseded.
+ */
+generation: number, };
 export type CodexResetResult = { outcome: string, message: string, quota: CodexQuota | null, };
 export type ToolAction = "read" | "edit" | "command" | "code-search" | "web-search" | "plan" | "agent" | "other";
 export type ApprovalDecisionView = {

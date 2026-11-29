@@ -12,6 +12,14 @@
 //! - `cabind guest-system ...`  query guest environment, validate JSON, or grow root
 //! - `cabind --version`
 
+/// The source revision this daemon was built from (`scripts/build-agentd.mjs`
+/// sets `CABIN_BUILD_REVISION`). Live tests check it to run the daemon of the
+/// revision under test, not one left on the runner.
+const REVISION_MARK: &str = match option_env!("CABIN_BUILD_REVISION") {
+    Some(revision) => revision,
+    None => "cabin-revision:unknown",
+};
+
 #[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
@@ -198,7 +206,7 @@ fn main() -> ExitCode {
     let paths = AppPaths::from_env();
     match args.first().map(String::as_str) {
         Some("--version") | Some("-V") => {
-            println!("cabind {}", agent_core::rpc::VERSION);
+            println!("cabind {} ({REVISION_MARK})", agent_core::rpc::VERSION);
             ExitCode::SUCCESS
         }
         Some("serve") => {

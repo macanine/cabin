@@ -27,6 +27,10 @@ shows progress and logs with cancel and retry controls.
 
 ## Workspaces and sessions
 
+- **Sync safety.** Once a project has synced, Two-way and Safe stop with an error instead of
+  deleting Mac files if the machine folder disappears. Incoming changes obey the Mac's own
+  ignore files and exclusions. **Erase and reinstall** refuses to remove any folder that holds
+  a synced or shared Mac folder, checked again just before anything is removed.
 - **Projects.** Start with an existing Mac folder or create a workspace on the VM. For a Mac
   folder, choose **Safe** to preserve guest edits, **Two-way** to share edits in both
   directions, or **Mirror** to make the guest copy match the Mac. Review conflicts per file.
@@ -59,6 +63,16 @@ shows progress and logs with cancel and retry controls.
   page manages each agent's user-level config with backups. **Skills**
   manages shared installs from GitHub, skills.sh, ZIPs, and existing agent folders. Find
   project skills under **Agents → Setup**.
+
+## Ports
+
+**Settings → Ports** lists the ports the machine listens on. **Forward** makes one reachable at
+`127.0.0.1` on this computer, on the same port number when it is free; otherwise the row shows
+the address it uses and why. A reverse forward makes a port on this computer reachable inside
+the machine. Both directions listen on loopback only and carry HTTP, HTTPS, WebSocket and raw
+TCP over Cabin's SSH connection. Forwards stay saved, come back after the machine reconnects,
+retry with a growing delay when they fail, and are independent of browser previews: closing
+a preview of a forwarded port leaves the forward running.
 
 ## Host CLI (macOS / Linux)
 
@@ -103,6 +117,21 @@ All chats use the [Agent Client Protocol](https://agentclientprotocol.com).
 | Pi | `pi-acp` runs the Setup CLI | Enter `/login` in Pi to choose a provider. |
 | Google Antigravity | `agy acp` from the managed Linux ARM64 release | `agy acp --login` handles sign-in. The live session supplies model and thinking choices. |
 
+Account and limit support per agent:
+
+| Agent | Signed-in identity | Switch accounts in Cabin | Plan limits |
+|---|---|---|---|
+| Claude Code | Email, organization and plan (a seat: the same email in two organizations is two accounts) | Through the CLI's own sign-in | `/usage` windows, read per verified seat |
+| Codex | ChatGPT account and email, or API key; a rotated token or a plan change is the same account | Yes, while Codex is idle; import, activate, remove and export | 5-hour and weekly windows, credits and reset cards from Codex's app-server |
+| OpenCode v2 | The CLI's own provider sign-ins | No: OpenCode keeps one config per provider | Not available: the provider bills per request |
+| Pi | The provider chosen with `/login` | No | Not available |
+| Google Antigravity | `agy`'s cached Google sign-in | No: agy keeps one sign-in | Limit and quota notices in chats ("Usage limit reached" with the reset time). Account quota is not read: the Linux CLI offers no command for it |
+
+A limit reading belongs to the account it was read for. A reading that comes back after a
+switch, sign-out or sign-in outside Cabin is dropped, as is one that is older than the reading
+already shown. If a read fails, the last good reading stays visible with the time it was
+taken. Using a Codex reset card is bound to the account checked just before the request.
+
 **Agents → Setup → Chat runtime** manages versions of the npm-based runtimes. The first chat
 installs the selected runtime if needed. See
 [runtime packages and pins](core/src/agent_runtime/runtimes.rs) and the
@@ -142,7 +171,15 @@ exit and policy across restarts. Monitoring samples the route periodically.
 Guest DNS goes through the selected route over HTTPS. Use **Region** to set the VM's time
 zone and language.
 
-Install **Chrome** to open a Sway desktop inside the app. **Apps** launches each installed
+Install **Chrome** to open a Sway desktop inside the app. Installation and repair are one
+transaction: Cabin stops the machine, works on a separate qcow2 layer over the unchanged disk,
+and verifies the Chrome package, the browser profile, the desktop session, the viewer and a
+headless Chrome run with a temporary profile before it merges the layer into the disk. If any
+step fails, or Cabin quits or crashes, the machine returns exactly to its previous state, including
+workspaces, files and a previous Chrome setup. A transaction that was already committed is
+finished instead. Recovery runs before the next start or machine operation, and the Chrome page
+offers **Restore previous state** or **Finish setup** if it could not complete. Setup needs about
+4 GiB of free Mac disk space for the staged changes, in addition to the usual reserve. **Apps** launches each installed
 GUI app in its own Sway workspace. **Environment** sets Chrome's region and identity. Region
 changes apply live and identity changes restart a running Chrome. Select **Open Chrome** to
 start the browser. Quitting Chrome leaves it stopped. VNC over SSH is the default display.
@@ -179,6 +216,10 @@ installation recovery. Both streams rotate at 2 MiB and keep three previous segm
 Set `CABIN_LOG_LEVEL=debug` on a process to include debug events such as sync timings.
 The default level is `info`. The `warn` and `error` levels reduce logging. Read the
 recent host stream with `vmctl --home <host-data>/vm logs --events`.
+
+Events carry a correlation id (`cid`) shared by the host and the guest for one request, and
+messages are redacted for tokens, keys and URL credentials before they are written. **Preview
+diagnostics** shows the whole report, already redacted, and lets you edit it before copying.
 
 QEMU serial output and installer output are available through the startup report and
 `vmctl logs`. Raw captures use files scoped to the operation or process. The serial and
@@ -289,7 +330,8 @@ Homebrew QEMU and its firmware for their disposable VMs. The desktop app downloa
 engine.
 
 OpenCode v2 covers the live ACP flow. Point the test at an installed `opencode2` binary.
-Claude Code, Codex, Pi, and Antigravity use offline checks.
+Claude Code, Codex, Pi, and Antigravity use offline checks. The provider parity audit against
+Orca is in [docs/acp-provider-parity.md](docs/acp-provider-parity.md).
 
 ```bash
 CABIN_LIVE_OPENCODE=1 CABIN_OPENCODE2_BIN=/path/to/opencode2 \
@@ -297,6 +339,14 @@ CABIN_LIVE_OPENCODE=1 CABIN_OPENCODE2_BIN=/path/to/opencode2 \
 ```
 
 ### Packaging
+
+Set the `APPLE_SIGNING_IDENTITY`, `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`,
+`APPLE_PASSWORD` and `APPLE_TEAM_ID` secrets to sign the macOS app with Developer ID, use the
+hardened runtime and notarize it; without them CI builds an ad-hoc signed app. CI then runs
+`node scripts/verify-macos-bundle.mjs <Cabin.app> [--signed]`, which checks the bundled
+resources, the signature, QEMU's `com.apple.security.hypervisor` entitlement, Gatekeeper and
+the stapled ticket. Linux packages get the daemon for the host architecture and the VM files
+from `scripts/bundle-resources.mjs`; CI builds the `.deb` and checks its contents.
 
 Release builds bundle QEMU and the guest daemon. On Windows, the NSIS installer downloads
 WebView2 if the runtime is missing, which requires internet access. `scripts/vendor.json`
@@ -335,6 +385,10 @@ then `~/.local/share/cabin`. It holds workspace and session data, tool state, co
 backups, and `usage.sqlite3`. Agent configuration stays under the guest user's home. Guest
 Node.js builds default to `/opt/node`, with `CABIN_NODE_ROOT` available as an override.
 
+- [CONTRIBUTING.md](CONTRIBUTING.md) explains the checks a change needs; [SECURITY.md](SECURITY.md)
+  how to report a vulnerability and the security model. Cabin is MIT licensed ([LICENSE](LICENSE));
+  bundled and ported third-party code is listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+  and library licenses in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 - [AGENTS.md](AGENTS.md) maps features to source files and records implementation contracts.
 - [PLAN.md](PLAN.md) describes the architecture, design tradeoffs, and open work.
 - [IP detection library](ip-detection/README.md) documents the standalone lookup API and

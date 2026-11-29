@@ -34,12 +34,14 @@ const TAB_LABEL_KEY: Record<(typeof SETTINGS_TABS)[number], StaticMessageKey> = 
   remote: "settings.tab.remote",
   cli: "settings.tab.cli",
   tools: "settings.tab.tools",
+  ports: "settings.tab.ports",
   machine: "settings.tab.machine",
   storage: "settings.tab.storage",
   permissions: "settings.tab.permissions",
 };
 const TAB_KEYWORDS: Partial<Record<(typeof SETTINGS_TABS)[number], string>> = {
   cli: "cabin cli shell passthrough terminal virtio 命令行 透传",
+  ports: "port forward forwarding localhost tunnel reverse 端口 转发",
   remote: "ssh remote ide vscode cursor 远程",
 };
 

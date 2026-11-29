@@ -102,10 +102,7 @@ impl Read for SyncPipe<PipeReader> {
 
 impl Write for SyncPipe<PipeWriter> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.call(|pipe| match pipe.write(buf) {
-            Ok(0) if !buf.is_empty() => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-            result => result,
-        })
+        self.call(|pipe| command_pipe::write(pipe, buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -298,9 +295,22 @@ pub(super) fn remote_scan(
     rules: &SyncRules,
     scope: Option<&[String]>,
 ) -> Result<Vec<Entry>, String> {
+    remote_scan_rooted(ssh, root, rules, scope, false)
+}
+
+/// `remote_scan` that fails when the guest root is gone, for a project that
+/// already has a base: deletions must never follow from a vanished root.
+pub(super) fn remote_scan_rooted(
+    ssh: &GuestTransport,
+    root: &str,
+    rules: &SyncRules,
+    scope: Option<&[String]>,
+    require_root: bool,
+) -> Result<Vec<Entry>, String> {
     let request = ScanRequest {
         rules: rules.clone(),
         scope: scope.map(|s| s.to_vec()),
+        require_root,
     };
     let request = serde_json::to_string(&request).map_err(err)?;
     let listing = with_remote(ssh, remote(ssh, "scan", root)?, "Scanning", |pipes| {

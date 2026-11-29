@@ -54,7 +54,7 @@ async function connect() {
     await send("Input.dispatchKeyEvent", { ...event, type: "keyDown", text: modifiers || char.length > 1 ? undefined : char });
     await send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
   };
-  return { run, open, key, errors };
+  return { run, open, key, errors, send };
 }
 
 async function test(name, body) {
@@ -64,7 +64,7 @@ async function test(name, body) {
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 
 try {
-  const { run, open, key, errors } = await connect();
+  const { run, open, key, errors, send } = await connect();
   const visible = (label) => run(`(() => { const b = [...document.querySelectorAll("button")].find((e) => e.textContent.includes(${JSON.stringify(label)})); if (!b) return false;
     const r = b.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.right <= innerWidth; })()`);
 
@@ -77,6 +77,35 @@ try {
       assert(!errors.length, errors[0]);
     });
   }
+  const shots = process.env.CABIN_UI_SHOTS;
+  for (const scheme of ["light", "dark"]) {
+    for (const tab of ["general", "network", "remote", "cli", "tools", "ports", "machine", "storage", "permissions"]) {
+      await test(`settings:${tab} in ${scheme} fits, keeps text status, and has no decorative marks`, async () => {
+        await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
+        await send("Page.navigate", { url: base + `settings:${tab}` });
+        await until(() => run(`!!document.querySelector(".split-list") && !!document.querySelector("h2")`), `settings:${tab}`, 30_000);
+        errors.length = 0;
+        await sleep(700);
+        const wide = await run(`[...document.querySelectorAll(".main, .set-group, .net-card, .set-row")].filter((e) => e.scrollWidth > e.clientWidth + 1).map((e) => e.className).join()`);
+        assert(!wide, `overflows: ${wide}`);
+        const marks = await run(`(() => {
+          const page = document.querySelector(".split-page");
+          const found = [];
+          if (page.querySelector(".split-list svg")) found.push("nav icon");
+          if (page.querySelector(".split-list .dot")) found.push("nav dot");
+          for (const el of page.querySelectorAll("h2 svg, h3 svg, .set-row-copy svg, .pill, .mantine-Badge-root, .net-status-badge, .net-guide-icon")) found.push(el.className.baseVal ?? el.className);
+          return found.join();
+        })()`);
+        assert(!marks, `decorative marks: ${marks}`);
+        assert(!errors.length, errors[0]);
+        if (shots) {
+          const { data } = await send("Page.captureScreenshot", { format: "png" });
+          (await import("node:fs")).writeFileSync(join(shots, `settings-${tab}-${scheme}.png`), Buffer.from(data, "base64"));
+        }
+      });
+    }
+  }
+  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
   await test("machine settings style and switch their three tabs", async () => {
     await open("settings:machine", "Diagnostics and recovery");
     const tabs = 'nav[aria-label="Machine"] > button';

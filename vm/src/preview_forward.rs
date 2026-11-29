@@ -56,6 +56,11 @@ pub fn start(cfg: &Config, port: u16) -> Result<String> {
     if port == 0 {
         return message("Choose a port to preview");
     }
+    // A saved forward of this port is reused, never owned: closing the
+    // preview leaves it running (`port_forward`).
+    if let Some(url) = crate::port_forward::local_url(&cfg.instance_dir(), port) {
+        return Ok(url);
+    }
     let runtime = Runtime::new(cfg);
     let pid = runtime
         .pid()

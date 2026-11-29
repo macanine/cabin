@@ -2,6 +2,7 @@
 //! (`acp`), on the runtime `runtimes` manages; `session` owns one live chat
 //! and `context` is the only write path a runtime gets.
 pub mod acp;
+pub mod confine;
 pub mod context;
 pub mod discover;
 pub mod runtimes;

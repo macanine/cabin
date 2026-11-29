@@ -1,10 +1,12 @@
 //! Shared local logging policy for Cabin's host, tools, and guest.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod files;
@@ -58,8 +60,170 @@ pub fn init(directory: &Path, source: &'static str) {
     });
 }
 
+thread_local! {
+    static CORRELATION: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// A new id that ties together the events one operation causes, on the host
+/// and in the guest (it travels in the guest RPC envelope as `cid`).
+pub fn new_correlation_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    format!(
+        "{:x}-{:x}-{:x}",
+        now,
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// The correlation id events on this thread carry, if any.
+pub fn correlation() -> Option<String> {
+    CORRELATION.with(|current| current.borrow().clone())
+}
+
+/// Run `work` with `id` as this thread's correlation id, restoring the
+/// previous one afterwards. Ids are limited to a short, safe alphabet.
+pub fn with_correlation<T>(id: &str, work: impl FnOnce() -> T) -> T {
+    let id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(64)
+        .collect();
+    let previous = CORRELATION.with(|current| current.replace((!id.is_empty()).then_some(id)));
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            CORRELATION.with(|current| *current.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(previous);
+    work()
+}
+
+const SECRET_KEYS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "api_key",
+    "apikey",
+    "api-key",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "authorization",
+    "cookie",
+    "x-api-key",
+];
+
+fn is_secret_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '=' | '~')
+}
+
+/// Replace secrets that slipped into a message: values after secret-looking
+/// keys, bearer tokens, JWTs, `sk-`/`ghp_`-style keys and URL credentials.
+pub fn redact_secrets(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let lower: Vec<char> = text.to_lowercase().chars().collect();
+    let lower = if lower.len() == chars.len() {
+        lower
+    } else {
+        chars.clone()
+    };
+    let starts = |at: usize, word: &str| {
+        let word: Vec<char> = word.chars().collect();
+        at + word.len() <= lower.len() && lower[at..at + word.len()] == word[..]
+    };
+    let boundary = |at: usize| at == 0 || !chars[at - 1].is_ascii_alphanumeric();
+    while i < chars.len() {
+        // key=value, key: value, "key":"value"
+        if boundary(i)
+            && let Some(key) = SECRET_KEYS.iter().find(|key| starts(i, key))
+        {
+            let mut j = i + key.chars().count();
+            let mut sep = j;
+            while sep < chars.len() && matches!(chars[sep], '"' | '\'' | ' ') {
+                sep += 1;
+            }
+            if sep < chars.len() && matches!(chars[sep], '=' | ':') {
+                j = sep + 1;
+                while j < chars.len() && matches!(chars[j], ' ' | '"' | '\'') {
+                    j += 1;
+                }
+                // `Authorization: Bearer x` keeps the scheme visible.
+                if starts(j, "bearer ") || starts(j, "basic ") {
+                    j += 6 + usize::from(starts(j, "bearer "));
+                }
+                let end = (j..chars.len())
+                    .find(|&k| !is_secret_char(chars[k]))
+                    .unwrap_or(chars.len());
+                if end > j {
+                    out.extend(&chars[i..j]);
+                    out.push_str("<redacted>");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if boundary(i) && starts(i, "bearer ") {
+            let j = i + 7;
+            let end = (j..chars.len())
+                .find(|&k| !is_secret_char(chars[k]))
+                .unwrap_or(chars.len());
+            if end > j {
+                out.extend(&chars[i..j]);
+                out.push_str("<redacted>");
+                i = end;
+                continue;
+            }
+        }
+        // JWTs and well-known key prefixes.
+        if boundary(i)
+            && (starts(i, "eyj")
+                || starts(i, "sk-")
+                || starts(i, "ghp_")
+                || starts(i, "gho_")
+                || starts(i, "github_pat_")
+                || starts(i, "xoxb-")
+                || starts(i, "aiza"))
+        {
+            let end = (i..chars.len())
+                .find(|&k| !is_secret_char(chars[k]))
+                .unwrap_or(chars.len());
+            if end - i >= 20 {
+                out.push_str("<redacted>");
+                i = end;
+                continue;
+            }
+        }
+        // scheme://user:password@host
+        if chars[i] == ':' && i + 2 < chars.len() && chars[i + 1] == '/' && chars[i + 2] == '/' {
+            let start = i + 3;
+            let end = (start..chars.len())
+                .find(|&k| chars[k].is_whitespace() || matches!(chars[k], '/' | '@'))
+                .unwrap_or(chars.len());
+            if end < chars.len() && chars[end] == '@' && end > start {
+                out.push_str("://<credentials>@");
+                i = end + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Keep application messages short and pass only diagnostic context. Never pass
-/// request bodies, credentials, chat content, or environment dumps here.
+/// request bodies, credentials, chat content, or environment dumps here; the
+/// message is redacted all the same.
 pub fn event(
     level: Level,
     component: &'static str,
@@ -77,9 +241,12 @@ pub fn event(
         "pid": std::process::id(),
         "component": component,
         "event": name,
-        "message": message.to_string().chars().take(MESSAGE_CHARS).collect::<String>(),
-    })
-    .to_string();
+        "message": redact_secrets(&message.to_string()).chars().take(MESSAGE_CHARS).collect::<String>(),
+    });
+    if let Some(cid) = correlation() {
+        line["cid"] = serde_json::Value::String(cid);
+    }
+    let mut line = line.to_string();
     line.push('\n');
     if append_record(&logger.path, &line, false).is_err() {
         let _ = io::stderr().lock().write_all(line.as_bytes());
@@ -419,5 +586,63 @@ mod tests {
         read.join().expect("diagnostic reader panicked");
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    #[test]
+    fn secrets_are_redacted_and_context_is_kept() {
+        let cases = [
+            (
+                "refresh_token=abc.def-123 failed",
+                "refresh_token=<redacted> failed",
+            ),
+            (
+                r#"{"access_token":"tok123456"}"#,
+                r#"{"access_token":"<redacted>"}"#,
+            ),
+            (
+                "Authorization: Bearer abcdefghijkl",
+                "Authorization: Bearer <redacted>",
+            ),
+            ("api_key: sk-live", "api_key: <redacted>"),
+            (
+                "proxy http://alice:pa55@example.com:8080 down",
+                "proxy http://<credentials>@example.com:8080 down",
+            ),
+            (
+                "used sk-ant-0123456789abcdefghij here",
+                "used <redacted> here",
+            ),
+            (
+                "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+                "jwt <redacted>",
+            ),
+            ("token count 42 of 100", "token count 42 of 100"),
+            ("tokens: 1200 used", "tokens: 1200 used"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_secrets(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn correlation_ids_are_scoped_to_the_operation() {
+        assert_eq!(correlation(), None);
+        let id = new_correlation_id();
+        let seen = with_correlation(&id, || {
+            let inner = with_correlation("nested-1", correlation);
+            (correlation(), inner)
+        });
+        assert_eq!(seen, (Some(id.clone()), Some("nested-1".into())));
+        assert_eq!(correlation(), None);
+        assert_eq!(
+            with_correlation("bad id;rm", correlation),
+            Some("badidrm".into())
+        );
+        assert_ne!(new_correlation_id(), id);
     }
 }

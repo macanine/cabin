@@ -15,6 +15,7 @@ contracts.
 | VM and release inputs | On Apple Silicon, Cabin runs an ARM64 guest under HVF with the bundled QEMU or the pinned macanine/qemu download for unbundled development. Windows x64 uses bundled QEMU with WHPX and can fall back to TCG. Linux uses its distribution's QEMU. Setup records the Ubuntu 24.04 or 26.04 LTS image's dated URL and SHA-256. Ubuntu's generic kernel supplies the required 9p and display drivers. |
 | Host and guest transport | Tauri commands run on the host. Guest commands use newline-delimited JSON RPC and typed events over `ssh ... cabind connect`. The per-machine SSH key authenticates the relay. The app compares the daemon's hello build hash with its Linux binary for the guest architecture and deploys it when needed. QMP, the guest agent, the serial console, and QEMU's gateway stream use per-instance AF_UNIX sockets on every host. |
 | Lifecycle and recovery | The installer collects System, Account, and Review before it starts provisioning. Guest system changes prepare, apply, verify, and roll back through the operation journal. Machine startup reports each phase and keeps its logs. A first-install rollback removes its incomplete disk, while repair uses the existing disk. |
+| Chrome transactions | `chrome_recovery` makes Chrome install and repair failure-atomic. It journals host record copies and EFI variables under `instance/chrome-recovery/` before the first change, stops the VM, makes the committed qcow2 read-only, and boots a qcow2 overlay (`Config::staged_boot`). After verification it records `committing` (the durable commit point) and merges the overlay in place with `qemu-img commit -d`, so it needs space only for the changes. Before the commit point, recovery deletes the overlay and restores the records. After it, recovery repeats the merge (an idempotent rewrite of the same clusters, followed by `qemu-img check -r leaks`) and publishes the staged records. Every Machine operation that boots, stops or maintains the disk reconciles first under the operation lock. The legacy `chrome-transaction.json` belongs to the old snapshot design and is only deleted. |
 | Desktop and tools | Sway is the guest desktop. noVNC over SSH is the default viewer. SPICE uses the same desktop through a private QEMU socket on supported machines. Node.js, Python, uv, and agent tooling are installed in the guest. |
 | UI and data flow | The React window consumes a startup snapshot and typed events. Host and guest report authoritative process and operation state. Visible reads refresh on entry, foreground return, updates, or bounded polling where events are unavailable. Settings use one column with the most relevant state and actions at the top. |
 | Project data | Agents work on the VM's local disk. Mac projects sync against a saved base. The VM supports 9p for optional live mounts outside project sync. |
@@ -155,6 +156,27 @@ commands. The desktop displays normalized chat state through typed IPC.
 The supplied [OpenCode acceptance test](README.md#opt-in-verification) covers edits,
 approvals, steering, restart, and resume. Offline checks cover the other adapters.
 
+- **Provider rules.** Provider notices, quota and retry wording, tool field spellings and
+  compaction markers ported from Orca live in `acp/provider_rules.rs` behind the dialect's
+  `rewrite_update`, `prompt_failure`, `withheld_commands` and `reopen_refusal`.
+  [Parity matrix](docs/acp-provider-parity.md)
+
+## Account consistency
+
+Codex accounts use one provider-scoped lock (`agents/codex/consistency.rs`: a process mutex
+and a file lock beside the index) for activation, import-and-activate, removal, the live
+`auth.json` sync, quota commits and reset-card use. Starting a chat or agent terminal and
+switching accounts share the session lifecycle lock, so the idle check and the credential
+write cannot be split by a new Codex session. The native `auth.json` is the source of truth;
+the index's `generation` changes whenever the active identity does, including a sign-in or
+sign-out outside Cabin. A quota read captures account, identity, generation and start order,
+runs without the lock, and is kept only if all still hold and no later reading was kept
+(Magpie's `quota_refresh.go` ordering). A failed read keeps the last good reading and marks it
+stale. Identity excludes the plan, so a plan change or token rotation stays one account. The
+UI drops responses from before a published account change (`src/lib/codexQuota.ts`), shows a
+reading only for the account it names, and keys limit history by that account and samples it
+at the time it was read.
+
 Claude's account inspection combines CLI status with local profile and subscription
 metadata. Antigravity usage imports completed generations and enriches them with companion
 SQLite metadata when available.
@@ -162,10 +184,28 @@ SQLite metadata when available.
 ·
 [CC Switch Antigravity importer](https://github.com/farion1231/cc-switch/blob/v4.0.38/src-tauri/src/services/session_usage_agy.rs)
 
+## Agent and session safety
+
+Agent processes, the terminals cabind opens for them and agent CLI terminals run with
+`no_new_privs` (`agent_runtime/confine.rs`), so `sudo` cannot raise them even though the guest
+user's sudoers entry stays in place for Cabin's provisioning over SSH. ACP file and terminal
+operations are confined to the session's workspace or worktree after resolving symlinks; Plan
+mode refuses writes and terminals, and only Full access reaches outside the workspace. Agents
+still share the guest user's account; OS-level isolation is open work below.
+
+The guest's SSH host key is generated with the seed and passed to cloud-init (`ssh_keys`); the
+host pins it in the instance's `known_hosts` under `HostKeyAlias=cabin-<name>` with
+`StrictHostKeyChecking=yes`. Machines installed earlier record their key on first use
+(`accept-new`) and are checked from then on.
+
 ## Current scope and open work
 
 - **Project sync.** The archive preserves whole-second modification times. Conflicts are
   resolved per file. The UI offers a choice of source version for each conflict.
+- **Port forwarding.** Forwards are per machine (`<instance>/ports.json`) and restored on each
+  guest connection; a background re-check while the panel is closed is open work.
+- **Live verification.** Live tests check that `cabind` was built from the commit under test
+  (`CABIN_TEST_REVISION`, embedded by `scripts/build-agentd.mjs`).
 - **Proxy subscriptions.** Import accepts Clash-style YAML as plain text or base64. The node
   catalog also supports manual entries.
 - **Agent configuration.** The shared MCP and Skills pages manage user-level settings.

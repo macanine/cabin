@@ -1,6 +1,7 @@
 [package]
 name = "cabin-desktop"
 version = "0.2.0"
+license = "MIT"
 description = "Desktop app for CLI agent workspaces on Ubuntu"
 edition = "2024"
 default-run = "cabin-desktop"

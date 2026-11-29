@@ -1,4 +1,4 @@
-import { SettingGroup, SettingRow } from "../../components/common";
+import { SettingGroup, SettingRow, SettingStatus } from "../../components/common";
 import { FolderAccessHelp } from "../../components/sync/FolderAccessHelp";
 import type { FolderAccessState } from "../../services/ipc/generated/common";
 import { refreshMacPermissions, useMacPermissions } from "../../state/macPermissions";
@@ -24,7 +24,9 @@ export function PermissionsSettings() {
         <div key={id} className="set-row !grid !grid-cols-1 !gap-2.5">
           <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1">
             <div className="set-row-copy"><strong>{name}</strong><span><code className="[overflow-wrap:anywhere]">{path}</code> · {needsWrite ? t("perm.readWrite") : t("perm.readOnly")}</span></div>
-            <span className={`pill ${access.state === "available" ? "ok" : "warn"}`}>{t(ACCESS_KEY[access.state] as "perm.state.available")}</span>
+            {access.state !== "available" && (
+              <SettingStatus tone="warn">{t(ACCESS_KEY[access.state] as "perm.state.available")}</SettingStatus>
+            )}
           </div>
           {access.message && <FolderAccessHelp path={path} needsWrite={needsWrite} message={access.message}
             privacy={access.privacySettings} onCheck={() => void refreshMacPermissions()} />}

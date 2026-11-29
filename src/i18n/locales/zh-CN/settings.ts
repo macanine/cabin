@@ -7,6 +7,7 @@ export const settingsZhCN = {
   "settings.tab.remote": "远程访问",
   "settings.tab.cli": "命令行透传",
   "settings.tab.tools": "工具环境",
+  "settings.tab.ports": "端口",
   "settings.tab.machine": "虚拟机",
   "settings.tab.storage": "存储空间",
   "settings.tab.permissions": "目录权限",

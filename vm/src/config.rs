@@ -85,6 +85,18 @@ pub struct Config {
     pub project_root: PathBuf,
     #[serde(skip)]
     pub home: PathBuf,
+    /// A staged Chrome transaction boots its candidate overlay and EFI
+    /// variables instead of the committed files (`chrome_recovery`). Never
+    /// persisted: a restarted app reconciles the journal before any boot.
+    #[serde(skip)]
+    pub staged_boot: Option<StagedBoot>,
+}
+
+/// Disk and EFI variable files that replace the committed ones for one boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedBoot {
+    pub disk: PathBuf,
+    pub efi_vars: PathBuf,
 }
 
 impl Default for Config {
@@ -130,6 +142,7 @@ impl Default for Config {
             provision_timeout: 900,
             project_root,
             home,
+            staged_boot: None,
         }
     }
 }
@@ -287,6 +300,7 @@ impl Config {
             provision_timeout: integer_at(value, "provision_timeout", defaults.provision_timeout),
             project_root: project_root.to_path_buf(),
             home: home.to_path_buf(),
+            staged_boot: None,
         })
     }
 
@@ -325,6 +339,17 @@ impl Config {
     pub fn efi_vars_path(&self) -> PathBuf {
         self.instance_paths().efi_vars()
     }
+    /// The disk QEMU opens: the committed image, or a staged candidate.
+    pub fn boot_disk_path(&self) -> PathBuf {
+        self.staged_boot
+            .as_ref()
+            .map_or_else(|| self.disk_path(), |staged| staged.disk.clone())
+    }
+    pub fn boot_efi_vars_path(&self) -> PathBuf {
+        self.staged_boot
+            .as_ref()
+            .map_or_else(|| self.efi_vars_path(), |staged| staged.efi_vars.clone())
+    }
     pub fn seed_path(&self) -> PathBuf {
         self.instance_paths().seed()
     }
@@ -342,6 +367,14 @@ impl Config {
     }
     pub fn ssh_pub_path(&self) -> PathBuf {
         self.instance_paths().ssh_public_key()
+    }
+    pub fn known_hosts_path(&self) -> PathBuf {
+        self.instance_paths().known_hosts()
+    }
+    /// The name the pinned host key is recorded under, independent of the
+    /// relay port that reaches it.
+    pub fn host_key_alias(&self) -> String {
+        format!("cabin-{}", self.name)
     }
     pub fn credentials_path(&self) -> PathBuf {
         self.instance_paths().credentials()
@@ -1099,6 +1132,16 @@ impl Config {
     }
 
     pub fn save_instance_meta(&self) -> Result<()> {
+        crate::util::atomic_write_bytes(
+            &self.instance_meta_path(),
+            &self.instance_meta_bytes(),
+            0o600,
+        )
+    }
+
+    /// The exact `instance.json` bytes `save_instance_meta` writes, keeping
+    /// the existing creation time.
+    pub fn instance_meta_bytes(&self) -> Vec<u8> {
         let mut meta = self.instance_meta();
         let existing = read_json(&self.instance_meta_path());
         let created_at = existing
@@ -1109,7 +1152,7 @@ impl Config {
         if let Some(map) = meta.as_object_mut() {
             map.insert("created_at".to_string(), Value::from(created_at));
         }
-        crate::util::atomic_write_json(&self.instance_meta_path(), &meta, 0o600)
+        (py_json::dumps_pretty(&meta) + "\n").into_bytes()
     }
 }
 

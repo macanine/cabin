@@ -70,9 +70,13 @@ export function BurnChart({
   const [hoverX, setHoverX] = useState<number | null>(null);
 
   // Keep each new reading; the effect runs when the provider's value changes.
+  // A kept (stale) reading is not a new sample, and a sample is timed when
+  // it was read, not when it was shown.
+  const observedAt = window.observedAt ?? null;
+  const stale = window.stale === true;
   useEffect(() => {
-    if (key && resetsAt != null) recordSample(key, resetsAt, { t: Date.now(), used });
-  }, [key, resetsAt, used]);
+    if (key && resetsAt != null && !stale) recordSample(key, resetsAt, { t: observedAt ?? Date.now(), used });
+  }, [key, resetsAt, used, observedAt, stale]);
 
   const geometry = useMemo(() => {
     if (!key || resetsAt == null || span == null || resetsAt - now > span) return null;

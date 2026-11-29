@@ -14,7 +14,7 @@ use agent_core::util::{LockExt, now_millis};
 use crate::host_permissions::check_folder;
 
 use super::pending::{Destination, Pending};
-use super::transport::{copy_git, pull_into, remote_apply, remote_scan};
+use super::transport::{copy_git, pull_into, remote_apply, remote_scan, remote_scan_rooted};
 #[cfg(windows)]
 use super::windows_paths;
 use super::{
@@ -120,6 +120,9 @@ impl SyncManager {
             scope
         };
         let scope_ref = scope.as_deref();
+        // Once a base exists the guest root must exist too: an empty listing
+        // from a vanished root would otherwise delete every Mac file.
+        let established = self.base_path(&project.id).exists();
         macro_rules! mark {
             ($label:expr, $started:expr) => {
                 cabin_diagnostics::event(
@@ -167,11 +170,12 @@ impl SyncManager {
                 return Ok(CycleOutcome::default());
             }
             let started = Instant::now();
-            let vm = listing(remote_scan(
+            let vm = listing(remote_scan_rooted(
                 guest,
                 &project.guest_path,
                 &project.rules,
                 scope_ref,
+                established,
             )?);
             mark!("guest_scan", started);
             (mac, vm, base_in, base_out, files)
@@ -183,7 +187,13 @@ impl SyncManager {
                 let vm = std::thread::Builder::new()
                     .name("sync-guest-scan".into())
                     .spawn_scoped(scope, || {
-                        remote_scan(guest, &project.guest_path, &project.rules, scope_ref)
+                        remote_scan_rooted(
+                            guest,
+                            &project.guest_path,
+                            &project.rules,
+                            scope_ref,
+                            established,
+                        )
                     })
                     .map_err(|error| format!("Could not start the guest scan: {error}"))?;
                 let mac = agent_core::sync::scan(&host, &project.rules, scope_ref).map_err(err);
@@ -287,6 +297,36 @@ impl SyncManager {
                 pending.settle(push.iter().chain(&delete_vm));
             }
         }
+        // Incoming changes obey the Mac's own exclusions: a path its rules or
+        // ignore files leave out is never written or deleted here.
+        let excluded_on_mac = |path: &String| {
+            let dir = vm
+                .get(path)
+                .or_else(|| mac.get(path))
+                .is_some_and(|entry| entry.kind == scan::EntryKind::Dir);
+            scan::excluded_here(&host, &project.rules, path, dir)
+        };
+        let mut kept = Vec::with_capacity(pull.len());
+        for path in pull {
+            if excluded_on_mac(&path).map_err(err)? {
+                cabin_diagnostics::event(
+                    cabin_diagnostics::Level::Debug,
+                    "sync",
+                    "excluded_pull",
+                    format_args!("{} path skipped", project.id),
+                );
+            } else {
+                kept.push(path);
+            }
+        }
+        let pull = kept;
+        let mut kept = Vec::with_capacity(delete_mac.len());
+        for path in delete_mac {
+            if !excluded_on_mac(&path).map_err(err)? {
+                kept.push(path);
+            }
+        }
+        let delete_mac = kept;
         if !pull.is_empty() || !delete_mac.is_empty() {
             require_running(stop)?;
             let checks = ApplyChecks::for_paths(&vm, &mac, &pull, &delete_mac).map_err(err)?;

@@ -139,7 +139,14 @@ pub struct ScanRequest {
     /// Limit the walk to these relative folders (and their ancestors);
     /// `None` walks everything.
     pub scope: Option<Vec<String>>,
+    /// The project already synced: a missing root is an error, never an
+    /// empty tree (which Two-way would read as every file deleted).
+    #[serde(default)]
+    pub require_root: bool,
 }
+
+/// What the guest says when an established sync root is gone.
+pub const MISSING_ROOT: &str = "The synced folder is missing in the machine";
 
 /// Request for the guest's `sync pack`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,6 +288,11 @@ pub fn run_command(args: &[String]) -> Result<(), String> {
             let entries = match root.metadata() {
                 Ok(_) => scan(&root, &request.rules, request.scope.as_deref())
                     .map_err(|e| e.to_string())?,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound && request.require_root =>
+                {
+                    return Err(format!("{MISSING_ROOT}: {}", root.display()));
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
                 Err(error) => return Err(error.to_string()),
             };

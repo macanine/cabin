@@ -45,6 +45,17 @@ fn start_install_gateway<'a>(
     Ok(Some(install))
 }
 
+/// Tokens, keys and URL credentials never reach a shared report, whichever
+/// excerpt or event they came in with.
+fn redact_secret_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = cabin_diagnostics::redact_secrets(text),
+        Value::Array(items) => items.iter_mut().for_each(redact_secret_strings),
+        Value::Object(map) => map.values_mut().for_each(redact_secret_strings),
+        _ => {}
+    }
+}
+
 impl Host {
     // ------------------------------------------------------ machine ops
 
@@ -265,6 +276,9 @@ impl Host {
                 "lines": lines,
             })
         });
+        // Only committed records are published, so `configured` always shows
+        // the last committed state, even while a transaction is pending.
+        let recovery = self.machine.chrome_recovery().map_err(Self::vm_error)?;
         let configured = cfg.desktop_chrome && cfg.browser_enabled();
         let probe =
             if configured && running && !busy && current.connection == GuestConnection::Connected {
@@ -286,6 +300,16 @@ impl Host {
             "canEnableSpice": running && !busy && current.connection == GuestConnection::Connected
                 && vm_core::chrome_feature::can_enable_spice(&cfg),
             "install": install,
+            "recovery": recovery.map(|status| json!({
+                "kind": status.kind,
+                "phase": status.phase,
+                "startedAt": status.started_at,
+                "updatedAt": status.updated_at,
+                "error": status.error,
+                "committed": status.committed,
+                "running": current.busy.as_deref() == Some("Installing Chrome")
+                    || current.busy.as_deref() == Some("Recovering Chrome"),
+            })),
         }))
     }
 
@@ -350,6 +374,17 @@ impl Host {
             self.disconnect_for_machine_change("The machine is restarting to install Chrome");
             let _ = vm_core::chrome_viewer::stop(&cfg);
             self.machine.install_chrome()
+        })
+    }
+
+    /// Finish or undo an interrupted Chrome install or repair (the Chrome page's
+    /// Retry recovery). Startup and every machine operation also reconcile.
+    pub fn recover_chrome(&self) -> Result<(), AppError> {
+        self.busy("Recovering Chrome", || {
+            self.disconnect_for_machine_change("The machine is recovering its Chrome setup");
+            let cfg = self.machine.config()?;
+            let _ = vm_core::chrome_viewer::stop(&cfg);
+            self.machine.recover_chrome().map(|_| ())
         })
     }
 
@@ -442,6 +477,40 @@ impl Host {
         Ok(json!({"port": port, "url": url}))
     }
 
+    pub fn ports(&self) -> Result<Vec<vm_core::port_forward::ForwardView>, AppError> {
+        self.machine.ports().map_err(Self::vm_error)
+    }
+
+    pub fn ports_discover(&self) -> Result<Vec<vm_core::port_forward::GuestListener>, AppError> {
+        self.machine.ports_discover().map_err(Self::vm_error)
+    }
+
+    pub fn ports_add(
+        &self,
+        direction: vm_core::port_forward::Direction,
+        guest_port: u16,
+        host_port: Option<u16>,
+        label: Option<String>,
+    ) -> Result<Vec<vm_core::port_forward::ForwardView>, AppError> {
+        self.machine
+            .ports_add(direction, guest_port, host_port, label)
+            .map_err(Self::vm_error)
+    }
+
+    pub fn ports_remove(
+        &self,
+        id: &str,
+    ) -> Result<Vec<vm_core::port_forward::ForwardView>, AppError> {
+        self.machine.ports_remove(id).map_err(Self::vm_error)
+    }
+
+    pub fn ports_retry(
+        &self,
+        id: &str,
+    ) -> Result<Vec<vm_core::port_forward::ForwardView>, AppError> {
+        self.machine.ports_retry(id).map_err(Self::vm_error)
+    }
+
     pub fn preview_close(&self, port: u16) -> Result<(), AppError> {
         self.machine.preview_close(port).map_err(Self::vm_error)
     }
@@ -478,7 +547,10 @@ impl Host {
             self.network
                 .suspend_store()
                 .map_err(|e| vm_core::Error::Message(e.message))?;
-            let result = self.sync.reset_storage(|| self.machine.destroy());
+            let shared = self.sync.shared_host_paths();
+            let result = self
+                .sync
+                .reset_storage(|| self.machine.destroy_protecting(&shared));
             if let Err(error) = result {
                 if let Err(reopen) = self.network.reopen_store() {
                     return Err(vm_core::Error::Message(format!(
@@ -651,6 +723,7 @@ impl Host {
             .flatten()
             .collect();
         redact_diagnostics(&mut report, &roots, &users);
+        redact_secret_strings(&mut report);
         serde_json::to_string_pretty(&report).map_err(|error| AppError::internal(error.to_string()))
     }
 

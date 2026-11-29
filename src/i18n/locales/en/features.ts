@@ -264,6 +264,7 @@ export const featuresEn = {
   "quota.readingLimits": "Reading live limits…",
   "quota.signInForLimits": "Sign in with a subscription plan to track 5-hour and 7-day limits.",
   "quota.noRollingWindow": "Uses provider API or CLI-managed billing rather than 5h/7d windows.",
+  "quota.staleReading": "Showing the reading from {time}. The latest read failed: {error}",
   "quota.noPlanWindows": "This plan did not report rolling 5-hour or 7-day windows.",
   "quota.liveStripTitle": "Live plan windows (5h / 7d)",
   "quota.openPacing": "Open pacing view",

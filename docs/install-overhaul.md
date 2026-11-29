@@ -1,5 +1,9 @@
 # Install and multi-platform overhaul
 
+> **Historical document.** This plan records how an earlier phase of Cabin was designed. It is
+> kept for context and may not match current behavior; see [README.md](../README.md) and
+> [PLAN.md](../PLAN.md) for what Cabin does now.
+
 Base: `windows-x64` (d4015b6). Working branch: `install-overhaul`.
 
 ## Goal

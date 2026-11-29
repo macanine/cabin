@@ -315,12 +315,12 @@ pub fn build_qemu_args(
         "-drive".to_string(),
         format!(
             "if=pflash,format=raw,unit=1,file={}",
-            qemu_path(&cfg.efi_vars_path())
+            qemu_path(&cfg.boot_efi_vars_path())
         ),
         "-drive".to_string(),
         format!(
             "if=none,id=disk,format=qcow2,file={},cache=writeback",
-            qemu_path(&cfg.disk_path())
+            qemu_path(&cfg.boot_disk_path())
         ),
         "-device".to_string(),
         "virtio-blk-pci,drive=disk,bootindex=0".to_string(),
@@ -688,6 +688,7 @@ impl Runtime {
         if matches!(self.recorded_pid(), Ok(None)) {
             let _ = crate::chrome_viewer::stop(&self.cfg);
             let _ = crate::preview_forward::stop(&self.cfg);
+            crate::port_forward::stop_dir(&self.cfg.instance_dir());
             for path in [self.cfg.pidfile(), self.cfg.runtime_path()] {
                 let _ = fs::remove_file(path);
             }
@@ -1021,11 +1022,20 @@ impl Runtime {
     }
 
     pub fn ssh_argv(&self, tty: bool) -> Result<Vec<String>> {
-        // The guest's host key changes with every install, so nothing is
-        // recorded. Use the null device, not `none`: OpenSSH 10.5 on macOS
-        // fails `Host key verification failed` with `UserKnownHostsFile=none`
-        // even under StrictHostKeyChecking=no.
+        // The guest's host key is pinned per instance under an alias, so a
+        // reinstall (a new instance directory) starts afresh and nothing else
+        // can answer for this machine. Machines installed with a seeded host
+        // key are checked strictly from the first connection; older ones
+        // record the key on first use and are checked from then on. Use the
+        // null device, not `none`, for the global file: OpenSSH 10.5 on macOS
+        // rejects `GlobalKnownHostsFile=none`.
         const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let known_hosts = self.cfg.known_hosts_path();
+        let strict = if known_hosts.is_file() {
+            "yes"
+        } else {
+            "accept-new"
+        };
         if !self.cfg.ssh_key_path().exists() {
             return message(format!(
                 "SSH key missing: {}",
@@ -1045,9 +1055,11 @@ impl Runtime {
             "-o".to_string(),
             "BatchMode=yes".to_string(),
             "-o".to_string(),
-            "StrictHostKeyChecking=no".to_string(),
+            format!("StrictHostKeyChecking={strict}"),
             "-o".to_string(),
-            format!("UserKnownHostsFile={NULL_DEVICE}"),
+            format!("UserKnownHostsFile={}", known_hosts.display()),
+            "-o".to_string(),
+            format!("HostKeyAlias={}", self.cfg.host_key_alias()),
             "-o".to_string(),
             format!("GlobalKnownHostsFile={NULL_DEVICE}"),
             "-o".to_string(),

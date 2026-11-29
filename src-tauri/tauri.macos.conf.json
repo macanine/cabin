@@ -11,7 +11,8 @@
       "../build/vendor/macos-arm64/": "vendor/"
     },
     "macOS": {
-      "minimumSystemVersion": "14.0"
+      "minimumSystemVersion": "14.0",
+      "hardenedRuntime": true
     }
   },
   "app": {

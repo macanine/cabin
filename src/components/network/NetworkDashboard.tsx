@@ -1,9 +1,4 @@
 import { Button, Loader, Select, Switch, Tooltip } from "@mantine/core";
-import {
-  IconAlertTriangle, IconArrowRight, IconDeviceLaptop, IconLayoutGrid,
-  IconPlayerPause, IconPlayerPlay, IconRefresh, IconRoute, IconServer,
-  IconShieldCheck, IconShieldLock, IconWorld,
-} from "@tabler/icons-react";
 import { useCallback, useMemo, useState } from "react";
 import type { GeoInfo } from "../../services/ipc/generated/core";
 import { normalizeRoute, type NetworkRoute } from "../../lib/networkRoute";
@@ -205,9 +200,6 @@ export function NetworkDashboard() {
       {needsGuidance ? (
         <section className={`net-guide-card ${bannerTone}`} role={holding ? "status" : "alert"} aria-label="Network status">
           <div className="net-guide-head">
-            <span className="net-guide-icon" aria-hidden>
-              {holding ? <Loader size={14} /> : status.paused ? <IconPlayerPause size={16} /> : <IconShieldLock size={16} />}
-            </span>
             <div className="min-w-0 flex-1">
               <strong className="block text-[15px] leading-snug font-semibold text-fg">{guidance.headline}</strong>
               <p className="m-0 mt-1 text-sm leading-relaxed text-muted">{guidance.explanation}</p>
@@ -218,7 +210,7 @@ export function NetworkDashboard() {
           {!holding && (
             <div className="flex flex-wrap items-center gap-2 pt-0.5">
               {status.paused ? (
-                <Button size="xs" leftSection={<IconPlayerPlay size={14} />} disabled={!canChangeGate} loading={gateBusy === "pause"} onClick={() => void runGate("pause")}>
+                <Button size="xs" disabled={!canChangeGate} loading={gateBusy === "pause"} onClick={() => void runGate("pause")}>
                   {t("network.resumeInternet")}
                 </Button>
               ) : status.exitPolicyError ? (
@@ -232,7 +224,7 @@ export function NetworkDashboard() {
                 </>
               ) : (
                 <>
-                  <Button size="xs" leftSection={<IconRefresh size={14} />} disabled={!canVerify} loading={gateBusy === "verify"} onClick={() => void runGate("verify")}>
+                  <Button size="xs" disabled={!canVerify} loading={gateBusy === "verify"} onClick={() => void runGate("verify")}>
                     {t("network.checkAgain")}
                   </Button>
                   {blockerFix && blockerFix.target !== "route" && (
@@ -246,9 +238,6 @@ export function NetworkDashboard() {
         </section>
       ) : (
         <section className="net-card net-head" aria-label="Network status">
-          <span className={`net-status-badge ${gateChecking ? "busy" : summary.tone === "ok" ? "ok" : ""}`} aria-hidden>
-            {gateChecking ? <Loader size={13} /> : <IconShieldCheck size={16} />}
-          </span>
           <div className="net-head-copy" role="status">
             <strong>{gateChecking ? t("network.verifying") : summary.tone === "ok" ? t("network.internetOpen") : !machineConnected ? t("network.machineOffline") : t("network.gatewayReady")}</strong>
             <span className="truncate" title={`${activePath} · ${policyLabel}`}>{activePath} · {policyLabel}</span>
@@ -256,7 +245,7 @@ export function NetworkDashboard() {
           <div className="flex flex-wrap items-center gap-1.5">
             {machineConnected && status.available && (
               <>
-                <Button size="xs" variant="default" leftSection={<IconRefresh size={13} />} disabled={!canVerify} loading={gateBusy === "verify"} onClick={() => void runGate("verify")}>
+                <Button size="xs" variant="default" disabled={!canVerify} loading={gateBusy === "verify"} onClick={() => void runGate("verify")}>
                   {t("network.checkNow")}
                 </Button>
                 <Button size="xs" variant="subtle" color="gray" disabled={!canChangeGate} loading={gateBusy === "pause"} onClick={() => void runGate("pause")}>
@@ -286,13 +275,12 @@ export function NetworkDashboard() {
             {draft.enabled && draft.chain.length > 0 && (
               <Tooltip label={dirty ? "Test draft chain" : "Test active chain"} openDelay={300}>
                 <button type="button" className="net-tool press" onClick={() => void live.recheck()} disabled={checking || blocked != null} aria-label={t("network.test")}>
-                  {checking ? <Loader size={13} /> : <IconRoute size={15} />}
+                  {checking && <Loader size={13} />}
                   <span>{t("network.test")}</span>
                 </button>
               </Tooltip>
             )}
             <button type="button" className="net-tool press" onClick={() => setDrawer((open) => !open)} aria-expanded={drawer}>
-              <IconLayoutGrid size={15} />
               <span>{t("network.nodes")}{catalog.nodes.length ? ` (${catalog.nodes.length})` : ""}</span>
             </button>
           </div>
@@ -329,18 +317,17 @@ export function NetworkDashboard() {
               />
               {(brokenAt != null || checkError) && (
                 <div className="net-chain-error" role="alert">
-                  <IconAlertTriangle size={13} />
                   <span>{checkError ?? `Link ${brokenAt! + 1} is down · ${check?.hops[brokenAt!]?.detail ?? "Unreachable"}`}</span>
                 </div>
               )}
             </div>
           ) : (
             <div className="net-direct-strip">
-              <span className="net-direct-node"><IconServer size={14} /> {t("network.directStripVm")}</span>
-              <IconArrowRight size={13} className="text-faint" aria-hidden />
-              <span className="net-direct-node"><IconDeviceLaptop size={14} /> {t("network.directStripHost")}</span>
-              <IconArrowRight size={13} className="text-faint" aria-hidden />
-              <span className="net-direct-node"><IconWorld size={14} /> {t("network.directStripWeb")}</span>
+              <span className="net-direct-node">{t("network.directStripVm")}</span>
+              <span className="text-faint" aria-hidden>→</span>
+              <span className="net-direct-node">{t("network.directStripHost")}</span>
+              <span className="text-faint" aria-hidden>→</span>
+              <span className="net-direct-node">{t("network.directStripWeb")}</span>
             </div>
           )}
 

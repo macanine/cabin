@@ -336,7 +336,7 @@ mod command_tree;
 pub use command_tree::CommandTree;
 
 pub mod command_pipe {
-    use std::io::{self, PipeReader, PipeWriter, Read};
+    use std::io::{self, PipeReader, PipeWriter, Read, Write};
 
     #[cfg(windows)]
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -351,11 +351,14 @@ pub mod command_pipe {
     use io::pipe;
 
     #[cfg(windows)]
+    const PIPE_BUFFER_SIZE: u32 = 64 * 1024;
+
+    #[cfg(windows)]
     fn pipe() -> io::Result<(PipeReader, PipeWriter)> {
         let (mut reader, mut writer) = (null_mut(), null_mut());
         // SAFETY: These are out parameters. Null security attributes make
         // the new handles non-inheritable until passed to Command.
-        if unsafe { CreatePipe(&mut reader, &mut writer, null(), 64 * 1024) } == 0 {
+        if unsafe { CreatePipe(&mut reader, &mut writer, null(), PIPE_BUFFER_SIZE) } == 0 {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: CreatePipe returned two new owned handles.
@@ -401,6 +404,17 @@ pub mod command_pipe {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    pub fn write(pipe: &mut PipeWriter, buffer: &[u8]) -> io::Result<usize> {
+        // A PIPE_NOWAIT write can return zero when the request exceeds the
+        // pipe quota, even on an empty pipe. Leave room for queued bytes.
+        #[cfg(windows)]
+        let buffer = &buffer[..buffer.len().min(PIPE_BUFFER_SIZE as usize / 4)];
+        match pipe.write(buffer) {
+            Ok(0) if !buffer.is_empty() => Err(io::ErrorKind::WouldBlock.into()),
+            result => result,
+        }
     }
 
     #[cfg(unix)]
@@ -459,5 +473,18 @@ mod tests {
         std::fs::write(system.join("WinHvPlatform.dll"), b"").unwrap();
         assert!(whpx_library_present(&dir));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_large_stdin_write_makes_progress_before_the_reader_starts() {
+        let (mut reader, mut writer) = command_pipe::input().unwrap();
+        let input = vec![b'x'; 256 * 1024];
+        let written = command_pipe::write(&mut writer, &input).unwrap();
+        assert!((1..input.len()).contains(&written));
+
+        let mut received = vec![0; written];
+        std::io::Read::read_exact(&mut reader, &mut received).unwrap();
+        assert_eq!(received, input[..written]);
     }
 }

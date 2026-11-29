@@ -533,6 +533,14 @@ function AgentQuotaSection({
         </Alert>
       )}
 
+      {quota.windows[0]?.stale && (
+        <p className="m-0 mb-2 text-xs text-warn" role="status">
+          {t("quota.staleReading", {
+            time: quota.windows[0].observedAt != null ? formatGuestDateTime(quota.windows[0].observedAt) : "—",
+            error: quota.error ?? "",
+          })}
+        </p>
+      )}
       {quota.windows.length > 0 ? (
         <div className="qp-grid">
           {quota.windows.map((window) => (

@@ -158,6 +158,11 @@ impl InstancePaths {
         self.root.join("id_ed25519.pub")
     }
 
+    /// The guest's SSH host key, pinned for this instance only.
+    pub fn known_hosts(&self) -> PathBuf {
+        self.root.join("known_hosts")
+    }
+
     pub fn credentials(&self) -> PathBuf {
         self.root.join("credentials.json")
     }

@@ -428,6 +428,9 @@ impl App {
         contents: Option<String>,
         activate: bool,
     ) -> Result<CodexAccounts> {
+        // Hold the session lifecycle lock across the idle check and the
+        // credential write, so no Codex chat or terminal starts in between.
+        let _lifecycle = activate.then(|| self.lock_terminal_lifecycle());
         if activate {
             self.ensure_codex_idle()?;
         }
@@ -437,6 +440,7 @@ impl App {
     }
 
     pub fn codex_switch_account(&self, id: &str) -> Result<CodexAccounts> {
+        let _lifecycle = self.lock_terminal_lifecycle();
         self.ensure_codex_idle()?;
         let accounts = agents::codex_switch_account(&self.ctx, id)?;
         self.agents();

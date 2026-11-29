@@ -93,6 +93,43 @@ jobs:
           path: core/target/${{ matrix.triple }}/release/cabind
           if-no-files-found: error
 
+  # The Linux packages must carry the daemon and VM files the app needs
+  # (scripts/bundle-resources.mjs); build the .deb and check its contents.
+  linux-package:
+    name: app (linux-x64 package)
+    needs: guest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: linux-package
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install WebKitGTK and packaging tools
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: cabind-x86_64
+          path: core/target/x86_64-unknown-linux-musl/release
+      - run: chmod +x core/target/x86_64-unknown-linux-musl/release/cabind
+      - name: Build the .deb
+        env:
+          CABIN_PREBUILT_CABIND: "1"
+        run: node scripts/tauri.mjs build --bundles deb
+      - name: The package carries the daemon and VM files
+        run: |
+          deb=$(ls src-tauri/target/release/bundle/deb/*.deb | head -1)
+          contents=$(dpkg -c "$deb")
+          for path in /cabind /vm/config/ /vm/assets/; do
+            echo "$contents" | grep -q "usr/lib/[^/]*$path" || { echo "missing $path in $deb"; exit 1; }
+          done
+
   app:
     name: app (${{ matrix.name }})
     needs: guest
@@ -191,7 +228,33 @@ jobs:
         shell: bash
         env:
           CABIN_PREBUILT_CABIND: "1"
+          # Set these repository secrets to sign with Developer ID and notarize; without
+          # them the macOS build is ad-hoc signed (QEMU keeps its hypervisor entitlement).
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Verify the macOS bundle (resources, signature, QEMU entitlement, notarization)
+        if: matrix.name == 'macos-arm64'
+        shell: bash
+        env:
+          SIGNED: ${{ secrets.APPLE_SIGNING_IDENTITY != '' && secrets.APPLE_ID != '' }}
+        run: |
+          app=src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Cabin.app
+          if [ "$SIGNED" = "true" ]; then
+            node scripts/verify-macos-bundle.mjs "$app" --signed
+          else
+            node scripts/verify-macos-bundle.mjs "$app"
+          fi
+
+      - name: Third-party license inventory is current
+        if: matrix.name == 'macos-arm64'
+        shell: bash
+        run: node scripts/third-party-licenses.mjs --check
 
       - name: Install Cabin and exercise packaged QEMU on Windows
         if: matrix.name == 'windows-x64'

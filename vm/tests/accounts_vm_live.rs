@@ -145,8 +145,7 @@ fn account_import_export_and_limits_over_guest_ssh() {
     let engine_home = PathBuf::from(
         std::env::var_os("CABIN_TEST_ENGINE_HOME").expect("set CABIN_TEST_ENGINE_HOME"),
     );
-    let agentd =
-        PathBuf::from(std::env::var_os("CABIN_TEST_AGENTD").expect("set CABIN_TEST_AGENTD"));
+    let agentd = support::agentd_under_test();
     assert!(image.is_file() && agentd.is_file());
     let dir = PathBuf::from(format!("/tmp/va-accounts-{}", std::process::id()));
     assert!(!dir.exists(), "refusing to reuse a test directory");

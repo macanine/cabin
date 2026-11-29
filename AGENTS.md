@@ -20,7 +20,7 @@ its existing README, such as [ip-detection/README.md](ip-detection/README.md).
 | IPC and application state | [common.ts](src/services/ipc/common.ts), [dispatch.rs](src-tauri/src/host/dispatch.rs), [rpc.rs](core/src/rpc.rs) | `src/services/ipc/`, `src/state/{store,reducer}.ts`, `core/src/model/`, `src-tauri/src/lib.rs` |
 | Routes, interfaces, and subscriptions | [NetworkDashboard.tsx](src/components/network/NetworkDashboard.tsx), [global_network/](src-tauri/src/global_network/mod.rs) | `src-tauri/src/global_network/{gate,paths,health,catalog}.rs`, `src/lib/networkRoute.ts`, `src/components/network/useNetworkLive.ts`, `vm/src/network_interfaces.rs`, `vm/src/netgw/`, `core/src/proxy/`, `tests/geo.test.mjs`, `vm/tests/gateway_interface_live.rs` |
 | Network checks and exit | [network_gate/](src-tauri/src/network_gate/), [network_health.rs](src-tauri/src/network_health.rs), [network_probe.rs](core/src/network_probe.rs) | `src-tauri/src/network_gate/{report,exit,browser}.rs`, `vm/src/network_probe_targets.rs`, `src/components/network/{NetworkGatePanel,NetworkCheckModal}.tsx`, `src/state/networkMonitor.ts`, `src/lib/networkSummary.ts`, `ip-detection/` |
-| Desktop and browser | [ChromeView.tsx](src/views/ChromeView.tsx), [chrome_feature.rs](vm/src/chrome_feature.rs) | `src/components/{BrowserEnvironmentPanel,ChromeViewer}.tsx`, `src/lib/browserEnvironment.ts`, `core/src/{browser,native_display}/`, `core/src/{guest_desktop,device_probe,guest_dns}.rs` |
+| Desktop and browser | [ChromeView.tsx](src/views/ChromeView.tsx), [chrome_feature.rs](vm/src/chrome_feature.rs), [chrome_recovery.rs](vm/src/chrome_recovery.rs) | `src/lib/chromeRecovery.ts`, `src/components/{BrowserEnvironmentPanel,ChromeViewer}.tsx`, `src/lib/browserEnvironment.ts`, `core/src/{browser,native_display}/`, `core/src/{guest_desktop,device_probe,guest_dns}.rs` |
 | App shell and window | [App.tsx](src/App.tsx), [TitleBar.tsx](src/components/TitleBar.tsx), [window_chrome.rs](src-tauri/src/window_chrome.rs) | `src/components/Sidebar.tsx`, `src/lib/windowChrome.ts`, `src/styles/shell.css`, `src-tauri/tauri.macos.conf.json` |
 | Chat runtime and rendering | [agent_runtime/](core/src/agent_runtime/), [Chat.tsx](src/components/Chat.tsx) | `core/src/agent_runtime/acp/{mod,dialect,view,antigravity_subagents}.rs`, `core/src/{chat_view,workspace_diff}.rs`, `src/components/chat/`, `src/lib/{chatTimeline,chatTasks}.ts`, `tests/chat-timeline.test.mjs` |
 | Agent setup and accounts | [AgentsView.tsx](src/views/AgentsView.tsx), [agents/](core/src/agents/) | `src/lib/{agentsHub,agentLimits}.ts`, `src/components/{PaceMeter,AccountLimits}.tsx`, `core/src/agents/claude/account.rs`, `core/src/agent_runtime/{acp/launch,runtimes}.rs` |
@@ -28,6 +28,7 @@ its existing README, such as [ip-detection/README.md](ip-detection/README.md).
 | Usage and performance | [UsageView.tsx](src/views/UsageView.tsx), [usage/](usage/), [MonitorPanel.tsx](src/components/MonitorPanel.tsx) | `src/components/usage/{UsageMonitor,usageParts}.tsx`, `src/lib/{usageView,perfGauges}.ts` |
 | Project sync and Mac permissions | [sync.rs](src-tauri/src/sync.rs), [core/src/sync/](core/src/sync/), [host_permissions.rs](src-tauri/src/host_permissions.rs) | `src/components/NewWorkspaceModal.tsx`, `src/components/sync/`, `src/lib/syncForm.ts`, `src/views/settings/PermissionsSettings.tsx` |
 | Host CLI and shell passthrough | [HostCliSettings.tsx](src/views/settings/HostCliSettings.tsx), [host_cli.rs](src-tauri/src/host_cli.rs), [native_cli.rs](src-tauri/src/native_cli.rs) | `src/services/ipc/hostCli.ts`, `core/src/{native_channel,native_serve}.rs`, `src-tauri/src/bin/cabin.rs` |
+| Ports | [PortsSettings.tsx](src/views/settings/PortsSettings.tsx), [port_forward.rs](vm/src/port_forward.rs) | `src/state/ports.ts`, `src/lib/ports.ts`, `src/services/ipc/ports.ts`, `vm/src/preview_forward.rs` |
 | Workbench and worktrees | [WorkbenchPanel.tsx](src/components/workbench/WorkbenchPanel.tsx), [core/src/workbench/](core/src/workbench/), [worktree.rs](core/src/worktree.rs) | `src/lib/workbench.ts`, `vm/src/preview_forward.rs`, `tests/workbench.test.mjs` |
 | Terminals and diffs | [Terminal.tsx](src/components/Terminal.tsx), [Diff.tsx](src/components/diff/Diff.tsx) | `src/lib/terminal/{engine,session,renderer,buffer,protocol,theme}.ts`, `src/lib/patch.ts`, `src/styles/{session,diff}.css` |
 
@@ -107,6 +108,11 @@ its existing README, such as [ip-detection/README.md](ip-detection/README.md).
   recovery. `desktop::launch` opens each GUI app in its own Sway workspace. Managed browser,
   device, desktop, and proxy DNS helpers run in guest Rust. `core/src/python.rs` manages
   Python and uv for user workspaces.
+- Chrome install and repair go through `chrome_recovery::run`. Guest changes happen only on the
+  staged overlay, and host records are rendered (`instance_meta_bytes`, `Step::applied_state`,
+  `StepContext::track_bytes`) and published only after the commit point. Machine paths that boot,
+  stop or maintain the disk use `Machine::lock_reconciled`. Fault points (`inject_fault`,
+  `CABIN_CHROME_FAULT` in debug builds) exist for tests only.
 - `BrowserEnvironmentPanel` edits region and identity and is the destination of browser
   fixes in Network Check. Apply region changes live with `sync_environment`. Apply identity
   changes in place and restart a running Chrome with `chrome_feature::apply_profile`. Record a live
@@ -215,6 +221,9 @@ its existing README, such as [ip-detection/README.md](ip-detection/README.md).
   porcelain v2 with `GIT_OPTIONAL_LOCKS=0`. Preview forwards the guest user's loopback
   listener through `ssh -N -L` and displays it in an iframe. The file tree uses
   `@headless-tree/react` and `@react-symbols/icons`. Code uses Shiki through `CodeView`.
+- Agent processes and their terminals start through `agent_runtime::confine` (`no_new_privs`);
+  ACP `fs/*` and `terminal/create` go through `Client::confined`. Do not spawn agent work
+  around them. Guest SSH always uses `Runtime::ssh_argv`, which pins the host key.
 - Plain terminals use `agent: null` (`'terminal'` in storage). The ACP terminal gets raw
   output, and its tool card uses `util::clean_terminal_text`. `src/lib/terminal/` drives
   `ghostty-web`'s WASM VT engine (`Ghostty` + `GhosttyTerminal`) directly with a

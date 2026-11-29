@@ -219,7 +219,7 @@ export function explainFailure(text: string, step?: string, log: readonly string
   }
   return {
     title: "A step failed",
-    advice: "Open Details to check the failed step, then retry. Copy diagnostics if you need to share the error.",
+    advice: "Open Details to check the failed step, then retry. Preview diagnostics if you need to share the error.",
   };
 }
 

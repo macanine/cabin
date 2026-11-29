@@ -638,7 +638,7 @@ fn read_command_output<'a>(
 
 fn write_command_input(stdin: &mut Option<(PipeWriter, &[u8])>) -> io::Result<bool> {
     if let Some((writer, pending)) = stdin {
-        match writer.write(pending) {
+        match crate::platform::command_pipe::write(writer, pending) {
             Ok(written) => {
                 *pending = &pending[written..];
                 if pending.is_empty() {
