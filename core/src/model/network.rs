@@ -327,6 +327,15 @@ pub struct GuestNetworkProbe {
     pub dns_ok: bool,
     #[cfg_attr(test, ts(type = "number | null"))]
     pub dns_ms: Option<u32>,
+    #[serde(default)]
+    #[cfg_attr(test, ts(type = "number | null"))]
+    pub dns_probe: Option<u32>,
+    #[serde(default)]
+    pub dns_tls_blocked: Option<bool>,
+    #[serde(default)]
+    pub chrome_system_dns: Option<bool>,
+    #[serde(default)]
+    pub chrome_webrtc_protected: Option<bool>,
     pub connect_ok: bool,
     #[cfg_attr(test, ts(type = "number | null"))]
     pub connect_ms: Option<u32>,
@@ -339,7 +348,8 @@ pub struct GuestNetworkProbe {
     pub private_blocked: bool,
     /// Only applicable while unrestricted public traffic is closed.
     pub unlisted_blocked: Option<bool>,
-    pub udp_blocked: bool,
+    /// Whether the unlisted UDP DNS question was dropped in verification mode.
+    pub udp_blocked: Option<bool>,
     pub error: Option<String>,
 }
 

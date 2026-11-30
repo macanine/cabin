@@ -303,12 +303,12 @@ impl Host {
         }
         if self.uses_gateway() {
             if let Some(attempt) = attempt {
-                attempt.note("Applying IPv4-only guest network configuration");
+                attempt.note("Applying guest network and DNS policies");
             }
             self.call_guest_with_timeout("network_ipv4_ensure", json!({}), Duration::from_secs(60))
                 .map_err(|error| {
                     let message = format!(
-                        "Could not configure IPv4-only guest networking: {}",
+                        "Could not configure guest network policies: {}",
                         error.message
                     );
                     self.network.invalidate_gate(&message);

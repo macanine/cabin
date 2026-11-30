@@ -993,6 +993,7 @@ fn audit_result(expected: Value, report: &Value, runtime_note: Option<String>) -
         "live": live,
         "observed": observed,
         "liveDetail": live_detail,
+        "webrtcLeak": report.get("webrtcLeak"),
         "error": error,
     })
 }

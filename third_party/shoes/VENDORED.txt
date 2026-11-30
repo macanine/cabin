@@ -8,6 +8,9 @@ Local changes (keep this list exact when upgrading):
   exposes the existing HTTP handler for caller-owned TCP sockets and cancellation.
   Embedded listeners and TUN use the IPv4-only resolver policy and reject
   custom DNS groups that could bypass it.
+- src/embed.rs and src/tun/mod.rs: `run_tun_controlled_with_tcp_service` delivers
+  the embedder's selected destination port to a local async TCP handler under
+  the relay gate. The gateway uses this for TCP DNS through its DoH resolver.
 - src/resolver.rs, src/client_proxy_selector.rs, src/tcp/socket_connector_impl.rs
   and src/client_proxy_chain.rs: filter IPv6 and require IPv4 literals at each
   embedded proxy-chain hop.

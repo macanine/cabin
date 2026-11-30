@@ -1,7 +1,6 @@
 //! Guest DNS: query checks, the DoH resolver with its pool and hedging, and
 //! the bootstrap servers used on a bound adapter.
 
-use super::MTU;
 use super::chain::{Upstream, client_chain};
 use super::relay::MAX_DNS_QUERY;
 use crate::util::LockExt;
@@ -11,7 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use shoes::embed::{HttpRelay, RelayTicket};
+use shoes::embed::{HttpRelay, LocalTcpService, RelayGate, RelayTicket};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
 use crate::{Error, Result};
 
@@ -246,12 +247,8 @@ fn interface_dns(_interface: &str) -> Vec<Ipv4Addr> {
     Vec::new()
 }
 
-/// DNS-over-HTTPS endpoints. A lookup starts with the one that answered last.
-const DOH_ENDPOINTS: [&str; 3] = [
-    "https://cloudflare-dns.com/dns-query",
-    "https://dns.alidns.com/dns-query",
-    "https://doh.pub/dns-query",
-];
+/// Cloudflare's IP-literal endpoints need no DNS bootstrap of their own.
+const DOH_ENDPOINTS: [&str; 2] = ["https://1.1.1.1/dns-query", "https://1.0.0.1/dns-query"];
 /// How long the preferred endpoint runs alone before the others join. A
 /// pooled connection answers in one round trip, well inside this even through
 /// a distant exit. A cold connection through a proxy needs about 1.5 s for
@@ -265,6 +262,8 @@ const DOH_BUDGET: Duration = Duration::from_millis(2500);
 const DOH_ATTEMPTS: usize = 48;
 /// Idle keep-alive connections kept per endpoint.
 const DOH_IDLE_PER_HOST: usize = 4;
+const TCP_CONNECTIONS: usize = 16;
+const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 /// `. IN NS`, sent to open pooled connections before the guest asks.
 const DOH_WARM_QUERY: [u8; 17] = [0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
 
@@ -361,6 +360,7 @@ pub(super) struct Resolver {
     configure: fn(ureq::AgentBuilder) -> ureq::AgentBuilder,
     pool: Mutex<Option<Arc<DohPool>>>,
     attempts: Arc<AtomicUsize>,
+    tcp_connections: Arc<Semaphore>,
     /// Open pooled connections when a policy resumes guest DNS.
     pub(super) warm_on_resume: bool,
     relay: HttpRelay,
@@ -451,21 +451,75 @@ impl Resolver {
             .map_err(|_| std::io::Error::other("DNS proxy failed to start"))??;
         Ok(Self {
             port,
-            preferred_doh: AtomicUsize::new(if matches!(upstream, Upstream::BoundDirect(_)) {
-                1
-            } else {
-                0
-            }),
+            preferred_doh: AtomicUsize::new(0),
             endpoints,
             configure,
             pool: Mutex::new(None),
             attempts: Arc::new(AtomicUsize::new(0)),
+            tcp_connections: Arc::new(Semaphore::new(TCP_CONNECTIONS)),
             warm_on_resume: false,
             relay,
             runtime,
             shutdown: Some(shutdown),
             thread: Some(thread),
         })
+    }
+
+    pub(super) fn tcp_service(self: Arc<Self>, gate: RelayGate) -> LocalTcpService {
+        LocalTcpService::new(53, move |stream| {
+            let resolver = self.clone();
+            let ticket = gate.ticket();
+            async move {
+                if let Some(ticket) = ticket {
+                    let _ = ticket.run(resolver.serve_tcp(stream, ticket.clone())).await;
+                }
+            }
+        })
+    }
+
+    async fn serve_tcp(
+        self: Arc<Self>,
+        mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        ticket: RelayTicket,
+    ) -> Option<()> {
+        let mut permit = self.tcp_connections.clone().try_acquire_owned().ok()?;
+        loop {
+            let mut query = tokio::time::timeout(TCP_TIMEOUT, async {
+                let length = usize::from(stream.read_u16().await.ok()?);
+                if !(12..=MAX_DNS_QUERY).contains(&length) {
+                    return None;
+                }
+                let mut query = vec![0; length];
+                stream.read_exact(&mut query).await.ok()?;
+                Some(query)
+            })
+            .await
+            .ok()??;
+            if !sanitize_dns_query(&mut query) {
+                return None;
+            }
+            let answer = if let Some(answer) = dns_ipv6_nodata(&query) {
+                answer
+            } else {
+                let resolver = self.clone();
+                let ticket = ticket.clone();
+                // Keep this slot with the lookup if suspension drops the TCP future.
+                let (answer, slot) =
+                    tokio::task::spawn_blocking(move || (resolver.lookup(&ticket, &query), permit))
+                        .await
+                        .ok()?;
+                permit = slot;
+                answer?
+            };
+            let length = u16::try_from(answer.len()).ok()?;
+            tokio::time::timeout(TCP_TIMEOUT, async {
+                stream.write_u16(length).await?;
+                stream.write_all(&answer).await
+            })
+            .await
+            .ok()?
+            .ok()?;
+        }
     }
 
     /// The connection pool for `ticket`'s epoch. Tickets all come from the
@@ -612,19 +666,11 @@ impl Resolver {
             match results.recv_timeout(wake.saturating_duration_since(std::time::Instant::now())) {
                 Ok((index, response)) => {
                     pending -= 1;
-                    if let Some(mut bytes) =
-                        response.filter(|bytes| valid_doh_response(query, bytes))
-                    {
+                    if let Some(bytes) = response.filter(|bytes| valid_doh_response(query, bytes)) {
                         if !ticket.is_current() {
                             return None;
                         }
                         self.preferred_doh.store(index, Ordering::Relaxed);
-                        if bytes.len() > MTU - 28 {
-                            // Signal truncation so a DNS client can retry over TCP.
-                            bytes.truncate(12);
-                            bytes[2] |= 0x02;
-                            bytes[4..12].fill(0);
-                        }
                         return Some(bytes);
                     }
                     hedge = None;
@@ -861,6 +907,7 @@ resolver #2
     #[derive(Clone, Copy, PartialEq)]
     enum DohBehavior {
         Answer,
+        LargeAnswer,
         Stall,
         Fail,
     }
@@ -918,6 +965,18 @@ resolver #2
                             answer[3] = 0x80;
                             let (status, body) = match behavior {
                                 DohBehavior::Fail => ("503 Unavailable", Vec::new()),
+                                DohBehavior::LargeAnswer => ("200 OK", large_answer(answer)),
+                                DohBehavior::Answer
+                                    if answer[12..].starts_with(
+                                        crate::network_probe_targets::DNS_PROBE_LABELS,
+                                    ) =>
+                                {
+                                    answer[7] = 1;
+                                    answer.extend_from_slice(&[
+                                        0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 1, 1, 1,
+                                    ]);
+                                    ("200 OK", answer)
+                                }
                                 _ => ("200 OK", answer),
                             };
                             let head = format!(
@@ -953,6 +1012,112 @@ resolver #2
         query.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
         query.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
         query
+    }
+
+    fn large_answer(mut answer: Vec<u8>) -> Vec<u8> {
+        answer[7] = 100;
+        for _ in 0..100 {
+            // Compressed owner name, IN A, TTL 60, four-byte address.
+            answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+        }
+        answer
+    }
+
+    #[test]
+    fn gateway_records_the_matching_doh_probe_only_for_the_current_policy() {
+        use crate::netgw::frame::{ETH_IPV4, ipv4_udp, read_frame, write_frame};
+        use crate::netgw::testutil::frame;
+        use crate::netgw::{GATEWAY_MAC, GUEST_IP, Gateway};
+        use crate::network_probe_targets::{DNS_PROBE_LABELS, PUBLIC_PROBE_V4, dns_probe_key};
+        use crate::sockets::UnixStream;
+
+        let server = FakeDoh::start(DohBehavior::Answer);
+        let dir = crate::sockets::test_dir();
+        let socket = dir.join("net.sock");
+        let gateway = Gateway::start_closed(
+            &socket,
+            Vec::new(),
+            Some(&Upstream::Direct),
+            (Ipv4Addr::LOCALHOST, 0).into(),
+        )
+        .unwrap();
+        *gateway.shared.resolver.locked() = Some(Arc::new(FakeDoh::resolver(&[&server])));
+        gateway.set_egress_mode(EgressMode::Checking);
+        let mut guest = UnixStream::connect(&socket).unwrap();
+        guest
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut query = a_query(7);
+        query.truncate(12);
+        query.extend_from_slice(DNS_PROBE_LABELS);
+        query.extend_from_slice(&[0, 1, 0, 1]);
+        let key = dns_probe_key(40123, 7);
+        assert!(!gateway.verified_dns_probe(key));
+        let packet = ipv4_udp(GUEST_IP, PUBLIC_PROBE_V4, 40123, 53, &query);
+        write_frame(&mut guest, &frame(GATEWAY_MAC, ETH_IPV4, &packet)).unwrap();
+        let mut reply = Vec::new();
+        read_frame(&mut guest, &mut reply).unwrap();
+        assert!(valid_doh_response(&query, &reply[14 + 28..]));
+        assert!(gateway.verified_dns_probe(key));
+        assert!(!gateway.verified_dns_probe(dns_probe_key(40124, 7)));
+        gateway.set_egress_mode(EgressMode::Open);
+        assert!(!gateway.verified_dns_probe(key));
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gateway_answers_truncated_udp_dns_over_tcp_through_the_same_doh() {
+        use crate::netgw::frame::{ETH_IPV4, ipv4_udp, read_frame, write_frame};
+        use crate::netgw::tests::GuestTcp;
+        use crate::netgw::testutil::frame;
+        use crate::netgw::{EgressMode, GATEWAY_MAC, GUEST_IP, Gateway};
+        use crate::sockets::UnixStream;
+
+        let server = FakeDoh::start(DohBehavior::LargeAnswer);
+        let dir = crate::sockets::test_dir();
+        let socket = dir.join("net.sock");
+        let gateway = Gateway::start_closed(
+            &socket,
+            Vec::new(),
+            Some(&Upstream::Direct),
+            (Ipv4Addr::LOCALHOST, 0).into(),
+        )
+        .unwrap();
+        *gateway.shared.resolver.locked() = Some(Arc::new(FakeDoh::resolver(&[&server])));
+        gateway.set_egress_mode(EgressMode::Open);
+        let mut guest = UnixStream::connect(socket).unwrap();
+        guest
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+
+        // An older lease or an explicitly selected DNS address follows the same policy.
+        let destination = Ipv4Addr::new(203, 0, 113, 53);
+        let query = a_query(0x1234);
+        let packet = ipv4_udp(GUEST_IP, destination, 40000, 53, &query);
+        write_frame(&mut guest, &frame(GATEWAY_MAC, ETH_IPV4, &packet)).unwrap();
+        let mut reply = Vec::new();
+        read_frame(&mut guest, &mut reply).unwrap();
+        let answer = &reply[14 + 28..];
+        assert!(valid_doh_response(&query, answer));
+        assert_eq!(answer[2] & 2, 2, "UDP answer must request TCP retry");
+        assert_eq!(answer.len(), query.len());
+
+        let mut tcp = GuestTcp::start_to(&mut guest, 40001, (destination, 53));
+        let mut wire = (query.len() as u16).to_be_bytes().to_vec();
+        wire.extend_from_slice(&query);
+        tcp.send(&mut guest, &wire);
+        tcp.seq += wire.len() as u32;
+        let mut expected = query;
+        expected[2] |= 0x80;
+        expected[3] = 0x80;
+        let answer = large_answer(expected);
+        let mut expected = (answer.len() as u16).to_be_bytes().to_vec();
+        expected.extend_from_slice(&answer);
+        tcp.receive(&mut guest, &expected);
+        assert_eq!(server.opened.load(Ordering::SeqCst), 1);
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn wait_for(what: &str, condition: impl Fn() -> bool) {

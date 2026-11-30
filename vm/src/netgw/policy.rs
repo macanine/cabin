@@ -1,7 +1,7 @@
 //! Egress modes and the packet classification each mode admits.
 
 use super::{GUEST_IP, MTU};
-use crate::network_probe_targets::{ALTERNATE_PROBE_V4, PUBLIC_PROBE_V4};
+use crate::network_probe_targets::{ALTERNATE_PROBE_V4, DNS_PROBE_LABELS, PUBLIC_PROBE_V4};
 use std::net::Ipv4Addr;
 
 use super::dns::dns_question;
@@ -54,7 +54,7 @@ impl EgressMode {
             Self::Open => true,
             Self::Install => tcp_packet(packet)
                 .and_then(|(ip, tcp)| remote_endpoint(ip, tcp, to_guest))
-                .is_some_and(|(_, port)| matches!(port, 80 | 443)),
+                .is_some_and(|(_, port)| matches!(port, 53 | 80 | 443)),
             Self::Checking | Self::Rechecking => tcp_packet(packet)
                 .and_then(|(ip, tcp)| remote_endpoint(ip, tcp, to_guest))
                 .is_some_and(verification_endpoint),
@@ -76,13 +76,12 @@ fn verification_endpoint((ip, port): (Ipv4Addr, u16)) -> bool {
 }
 
 fn restrict_verification_dns(query: &mut Vec<u8>) -> bool {
-    const NAME: &[u8] = b"\x03one\x03one\x03one\x03one\x00";
-    let name_end = 12 + NAME.len();
+    let name_end = 12 + DNS_PROBE_LABELS.len();
     let question_end = name_end + 4;
     if query.len() < question_end
         || query[2] & 0xf8 != 0
         || query[4..6] != [0, 1]
-        || !query[12..name_end].eq_ignore_ascii_case(NAME)
+        || !query[12..name_end].eq_ignore_ascii_case(DNS_PROBE_LABELS)
         || !matches!(&query[name_end..question_end], [0, 1 | 28, 0, 1])
     {
         return false;
@@ -233,7 +232,7 @@ mod tests {
     #[test]
     fn install_mode_admits_dns_and_package_ports_only() {
         let mut tcp = vec![0u8; 20];
-        for port in [80u16, 443] {
+        for port in [53u16, 80, 443] {
             tcp[2..4].copy_from_slice(&port.to_be_bytes());
             let allowed = ipv4_frame(6, Ipv4Addr::new(93, 184, 216, 34), &tcp)[14..].to_vec();
             assert!(

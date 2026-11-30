@@ -196,11 +196,11 @@ pub struct TcpConnection {
 
 impl TcpConnection {
     /// Create a new TCP connection.
-    pub fn new(control: Arc<TcpConnectionControl>, wake: Wake) -> Self {
+    pub(super) fn new(control: Arc<TcpConnectionControl>, wake: Wake) -> Self {
         Self { control, wake }
     }
 
-    pub fn control(&self) -> Arc<TcpConnectionControl> {
+    pub(super) fn control(&self) -> Arc<TcpConnectionControl> {
         self.control.clone()
     }
 

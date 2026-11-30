@@ -427,11 +427,15 @@ export type NetworkCheckCategory = "route" | "gateway" | "dns" | "transport" | "
 export type NetworkEvidence = { label: string, value: string, source: string, observedAt: number | null, };
 export type NetworkCheckItem = { id: string, title: string, category: NetworkCheckCategory, status: NetworkCheckStatus, required: boolean, summary: string, evidence: Array<NetworkEvidence>, };
 export type NetworkCheckReport = { id: string, revision: string, startedAt: number, finishedAt: number, checks: Array<NetworkCheckItem>, passedRequired: number, totalRequired: number, canOpen: boolean, };
-export type GuestNetworkProbe = { checkedAt: number, hostname: string | null, username: string | null, timezone: string | null, language: string | null, dnsOk: boolean, dnsMs: number | null, connectOk: boolean, connectMs: number | null, httpsOk: boolean, httpsMs: number | null, publicIp: string | null, traceLocation: string | null, ipv6Blocked: boolean, privateBlocked: boolean,
+export type GuestNetworkProbe = { checkedAt: number, hostname: string | null, username: string | null, timezone: string | null, language: string | null, dnsOk: boolean, dnsMs: number | null, dnsProbe: number | null, dnsTlsBlocked: boolean | null, chromeSystemDns: boolean | null, chromeWebrtcProtected: boolean | null, connectOk: boolean, connectMs: number | null, httpsOk: boolean, httpsMs: number | null, publicIp: string | null, traceLocation: string | null, ipv6Blocked: boolean, privateBlocked: boolean,
 /**
  * Only applicable while unrestricted public traffic is closed.
  */
-unlistedBlocked: boolean | null, udpBlocked: boolean, error: string | null, };
+unlistedBlocked: boolean | null,
+/**
+ * Whether the unlisted UDP DNS question was dropped in verification mode.
+ */
+udpBlocked: boolean | null, error: string | null, };
 export type BrowserEnvironmentState = { timezone: string | null, language: string | null, languages: Array<string>, platform: string | null, };
 export type BrowserEnvironmentProbe = { enabled: boolean, expected: BrowserEnvironmentState,
 /**
@@ -442,6 +446,10 @@ installed: BrowserEnvironmentState | null, live: BrowserLive, observed: BrowserE
  * Why the live browser has no observation, in a few words.
  */
 liveDetail: string | null,
+/**
+ * Whether a live local ICE check exposed a literal IP address.
+ */
+webrtcLeak: boolean | null,
 /**
  * A problem with the installed settings (blocks: they must be right).
  */

@@ -51,7 +51,7 @@ pub const GATEWAY_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x0a, 0x03, 0x01];
 pub const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x0a, 0x03, 0x0f];
 pub const MTU: usize = 1500;
 /// Used when no DNS servers are configured.
-pub const DEFAULT_DNS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+pub const DEFAULT_DNS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
 
 /// Cumulative IP bytes from the guest's point of view, for the life of this gateway.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -135,6 +135,7 @@ impl Gateway {
                 held_packets: VecDeque::new(),
                 held_dns: VecDeque::new(),
                 dns_inflight: 0,
+                verified_dns_probes: VecDeque::new(),
             }),
             held_ready: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -358,6 +359,15 @@ impl Gateway {
             rx_bytes: self.shared.rx_bytes.load(Ordering::Relaxed),
             tx_bytes: self.shared.tx_bytes.load(Ordering::Relaxed),
         }
+    }
+
+    /// Evidence that this gateway answered the guest's fixed probe through DoH.
+    pub fn verified_dns_probe(&self, key: u32) -> bool {
+        self.shared
+            .egress
+            .locked()
+            .verified_dns_probes
+            .contains(&key)
     }
 
     /// The stack's last error (it stopped), if any.

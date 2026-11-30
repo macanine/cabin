@@ -400,6 +400,7 @@ impl Host {
                     gateway_running: self.network.is_up(),
                     gateway_connected: self.network.gateway_connected(),
                     guest: probe,
+                    dns_via_gateway: self.network.verified_dns_probe(probe.dns_probe),
                     require_closed_boundary: attempt.checks_closed_boundary(),
                     browser,
                     exits,
@@ -475,7 +476,7 @@ impl Host {
                 .all(|check| {
                     matches!(
                         check.id.as_str(),
-                        "dns" | "transport" | "boundary" | "gateway"
+                        "dns" | "dnsLeak" | "transport" | "boundary" | "gateway"
                     )
                 }) {
                 HoldCheck::Guest
@@ -648,6 +649,15 @@ impl Host {
         if !probe.dns_ok {
             return Err("The machine could not resolve the check hostname".into());
         }
+        if !self.network.verified_dns_probe(probe.dns_probe)
+            || probe.dns_tls_blocked != Some(true)
+            || probe.chrome_system_dns == Some(false)
+        {
+            return Err("The machine's DNS leak protection did not pass".into());
+        }
+        if probe.chrome_webrtc_protected == Some(false) {
+            return Err("Chrome's WebRTC leak protection did not pass".into());
+        }
         if !(probe.connect_ok && probe.https_ok) {
             return Err(probe
                 .error
@@ -655,7 +665,7 @@ impl Host {
         }
         if !(probe.private_blocked
             && probe.ipv6_blocked
-            && probe.udp_blocked
+            && probe.udp_blocked == Some(true)
             && probe.unlisted_blocked == Some(true))
         {
             return Err("The machine's traffic boundary did not pass".into());

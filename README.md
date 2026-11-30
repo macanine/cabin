@@ -168,8 +168,13 @@ residential IP** if the route rotates addresses within a verified country and co
 confirmed violation closes the gateway. A normal check retains the approved exit, and
 **Approve new exit** replaces it only after a successful full check. Baselines persist per
 exit and policy across restarts. Monitoring samples the route periodically.
-Guest DNS goes through the selected route over HTTPS. Use **Region** to set the VM's time
-zone and language.
+The gateway resolves guest DNS on UDP and TCP port 53 through Cloudflare DoH
+(`1.1.1.1` or `1.0.0.1`) over the selected route. It blocks guest traffic to the
+standard DoT and DoQ port (853). Network Check matches a fresh guest query with
+the gateway's Cloudflare DoH observation. Managed Chrome uses the guest resolver
+and blocks non-proxied WebRTC UDP. A local ICE check also blocks authorization
+if it observes a literal IP address. Use
+**Region** to set the VM's time zone and language.
 
 Install **Chrome** to open a Sway desktop inside the app. Installation and repair are one
 transaction: Cabin stops the machine, works on a separate qcow2 layer over the unchanged disk,

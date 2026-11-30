@@ -366,7 +366,7 @@ pub async fn run_tun_controlled(
     gate: RelayGate,
     device: UdpSocket,
 ) -> std::io::Result<()> {
-    run_tun_inner(config_yaml, shutdown, gate, None, device).await
+    run_tun_inner(config_yaml, shutdown, gate, None, device, None).await
 }
 
 /// Run a controlled TUN relay with DNS and first-hop sockets bound to one interface.
@@ -377,7 +377,21 @@ pub async fn run_tun_controlled_with_bound_dns(
     bound: BoundDns,
     device: UdpSocket,
 ) -> std::io::Result<()> {
-    run_tun_inner(config_yaml, shutdown, gate, Some(bound), device).await
+    run_tun_inner(config_yaml, shutdown, gate, Some(bound), device, None).await
+}
+
+pub use crate::tun::{LocalTcpService, TcpConnection};
+
+/// Deliver a host-selected TCP destination port to an in-process service.
+pub async fn run_tun_controlled_with_tcp_service(
+    config_yaml: &str,
+    shutdown: oneshot::Receiver<()>,
+    gate: RelayGate,
+    bound: Option<BoundDns>,
+    device: UdpSocket,
+    service: LocalTcpService,
+) -> std::io::Result<()> {
+    run_tun_inner(config_yaml, shutdown, gate, bound, device, Some(service)).await
 }
 
 async fn run_tun_inner(
@@ -386,6 +400,7 @@ async fn run_tun_inner(
     gate: RelayGate,
     bound: Option<BoundDns>,
     device: UdpSocket,
+    local_tcp: Option<LocalTcpService>,
 ) -> std::io::Result<()> {
     let configs = parse(config_yaml)?;
     let (configs, _) = convert_cert_paths(configs).await?;
@@ -419,7 +434,8 @@ async fn run_tun_inner(
             crate::resolver::ipv4_only(dns_registry.get_for_server(None))
         }
     };
-    crate::tun::run_tun_from_config_controlled(tun, device, shutdown, resolver, gate).await
+    crate::tun::run_tun_from_config_controlled(tun, device, shutdown, resolver, gate, local_tcp)
+        .await
 }
 
 #[cfg(test)]

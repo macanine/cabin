@@ -15,6 +15,7 @@ pub struct CheckInputs<'a> {
     pub gateway_running: bool,
     pub gateway_connected: bool,
     pub guest: &'a GuestNetworkProbe,
+    pub dns_via_gateway: bool,
     pub require_closed_boundary: bool,
     pub browser: Option<&'a BrowserEnvironmentProbe>,
     pub exits: &'a [Result<GeoInfo, String>],
@@ -162,6 +163,54 @@ pub fn evaluate_report(inputs: CheckInputs<'_>, started_at: i64) -> NetworkCheck
         )],
     ));
 
+    let dns_protected = inputs.dns_via_gateway
+        && guest.dns_tls_blocked == Some(true)
+        && guest.chrome_system_dns != Some(false);
+    checks.push(item(
+        "dnsLeak",
+        "DNS leak protection",
+        NetworkCheckCategory::Dns,
+        if dns_protected {
+            NetworkCheckStatus::Pass
+        } else {
+            NetworkCheckStatus::Fail
+        },
+        true,
+        if !inputs.dns_via_gateway {
+            "The gateway did not confirm this machine query through Cloudflare DoH"
+        } else if guest.dns_tls_blocked != Some(true) {
+            "The machine could not confirm that direct DNS over TLS is blocked"
+        } else if guest.chrome_system_dns == Some(false) {
+            "Chrome must use the machine DNS resolver"
+        } else {
+            "The query used Cloudflare DoH through the gateway and direct DoT is blocked"
+        },
+        vec![
+            evidence(
+                "Cloudflare DoH",
+                if inputs.dns_via_gateway {
+                    "confirmed"
+                } else {
+                    "unconfirmed"
+                },
+                "gateway DNS probe",
+                guest.checked_at,
+            ),
+            evidence(
+                "Direct TCP 853",
+                match guest.dns_tls_blocked {
+                    Some(true) => "blocked",
+                    Some(false) => "reachable",
+                    None => "unconfirmed",
+                },
+                "machine probe",
+                guest.checked_at,
+            ),
+        ],
+    ));
+
+    checks.push(super::browser::webrtc_check(guest, inputs.browser));
+
     let transport_ok = guest.connect_ok && guest.https_ok && guest.public_ip.is_some();
     checks.push(item(
         "transport",
@@ -211,8 +260,8 @@ pub fn evaluate_report(inputs: CheckInputs<'_>, started_at: i64) -> NetworkCheck
 
     let boundary_ok = guest.ipv6_blocked
         && guest.private_blocked
-        && (!inputs.require_closed_boundary || guest.unlisted_blocked == Some(true))
-        && guest.udp_blocked;
+        && (!inputs.require_closed_boundary
+            || (guest.unlisted_blocked == Some(true) && guest.udp_blocked == Some(true)));
     checks.push(item(
         "boundary",
         "Traffic boundary",
@@ -223,7 +272,7 @@ pub fn evaluate_report(inputs: CheckInputs<'_>, started_at: i64) -> NetworkCheck
             NetworkCheckStatus::Fail
         },
         true,
-        "Unlisted IPv6, private-network and direct UDP probes must stay closed",
+        "Private networks and IPv6 must stay closed. Restricted checks also test unlisted TCP and DNS traffic.",
         vec![
             evidence(
                 "IPv6",
@@ -256,11 +305,11 @@ pub fn evaluate_report(inputs: CheckInputs<'_>, started_at: i64) -> NetworkCheck
                 guest.checked_at,
             ),
             evidence(
-                "Direct UDP",
-                if guest.udp_blocked {
-                    "closed"
-                } else {
-                    "answered"
+                "Unlisted UDP DNS query",
+                match guest.udp_blocked {
+                    Some(true) => "closed",
+                    Some(false) => "answered",
+                    None => "checked when access is restricted",
                 },
                 "machine probe",
                 guest.checked_at,
@@ -529,6 +578,7 @@ mod tests {
                 gateway_running: true,
                 gateway_connected: true,
                 guest: &guest,
+                dns_via_gateway: true,
                 require_closed_boundary: true,
                 browser: None,
                 exits: &samples,
@@ -547,6 +597,7 @@ mod tests {
                 gateway_running: true,
                 gateway_connected: true,
                 guest: &guest,
+                dns_via_gateway: true,
                 require_closed_boundary: true,
                 browser: None,
                 exits: &samples[..1],
@@ -582,5 +633,44 @@ mod tests {
             .unwrap();
         assert_eq!(timezone.status, NetworkCheckStatus::Fail);
         assert!(timezone.required);
+    }
+
+    #[test]
+    fn renewal_requires_doh_evidence_without_an_unlisted_dns_probe() {
+        let mut guest = probe("203.0.113.8", "America/New_York");
+        guest.udp_blocked = None;
+        guest.unlisted_blocked = None;
+        let samples = vec![
+            Ok(geo("one", "203.0.113.8", "America/New_York")),
+            Ok(geo("two", "203.0.113.8", "America/New_York")),
+        ];
+        let route = NetworkRoute::default();
+        let evaluate = |dns_via_gateway| {
+            evaluate_report(
+                CheckInputs {
+                    route: &route,
+                    profile_revision: None,
+                    route_check: None,
+                    gateway_running: true,
+                    gateway_connected: true,
+                    guest: &guest,
+                    dns_via_gateway,
+                    require_closed_boundary: false,
+                    browser: None,
+                    exits: &samples,
+                    exit_policy_error: None,
+                },
+                1,
+            )
+        };
+        assert!(evaluate(true).can_open);
+        let report = evaluate(false);
+        assert!(!report.can_open);
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| check.id == "dnsLeak" && check.status == NetworkCheckStatus::Fail)
+        );
     }
 }

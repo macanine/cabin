@@ -1,6 +1,7 @@
 //! Opt-in end-to-end test using an isolated Ubuntu cloud image and QEMU.
 //! CABIN_TEST_IMAGE=/path/to/ubuntu-arm64.img cargo test --test gateway_vm_live -- --ignored --nocapture
 #![cfg(target_os = "macos")]
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -169,7 +170,7 @@ fn guest_dns_tcp_proxy_switch_and_fail_closed() {
     let output = ssh(
         port,
         &key,
-        r#""$HOME/.local/bin/guest-test-helper" network connect 10.0.2.2:22",
+        r#""$HOME/.local/bin/guest-test-helper" network connect 10.0.2.2:22"#,
     );
     assert!(
         !output.status.success(),
@@ -203,6 +204,7 @@ fn guest_dns_tcp_proxy_switch_and_fail_closed() {
                 stream.read_exact(&mut greeting).unwrap();
                 let mut methods = vec![0; greeting[1] as usize];
                 stream.read_exact(&mut methods).unwrap();
+                stream.write_all(&[5, 0]).unwrap();
                 let mut header = [0u8; 4];
                 stream.read_exact(&mut header).unwrap();
                 assert_eq!(&header[..2], &[5, 1]);
@@ -233,9 +235,7 @@ fn guest_dns_tcp_proxy_switch_and_fail_closed() {
                 } else {
                     Some(std::net::TcpStream::connect((host.as_str(), target_port)).unwrap())
                 };
-                stream
-                    .write_all(&[5, 0, 5, 0, 0, 1, 127, 0, 0, 1, 0, 1])
-                    .unwrap();
+                stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1]).unwrap();
                 if let Some(mut upstream) = upstream {
                     let mut stream_in = stream.try_clone().unwrap();
                     let mut upstream_out = upstream.try_clone().unwrap();
@@ -262,7 +262,7 @@ fn guest_dns_tcp_proxy_switch_and_fail_closed() {
     let output = ssh(
         port,
         &key,
-        r#""$HOME/.local/bin/guest-test-helper" network connect 1.1.1.1:80 "GET / HTTP/1.0"",
+        r#""$HOME/.local/bin/guest-test-helper" network connect 1.1.1.1:80 "GET / HTTP/1.0""#,
     );
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("200 OK"),
@@ -281,20 +281,24 @@ fn guest_dns_tcp_proxy_switch_and_fail_closed() {
     let output = ssh(
         port,
         &key,
-        r#""$HOME/.local/bin/guest-test-helper" network resolve www.rust-lang.org",
+        r#""$HOME/.local/bin/guest-test-helper" network resolve www.rust-lang.org"#,
     );
     assert!(
         output.status.success(),
         "DNS through proxy failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let is_cloudflare_doh =
+        |address: &[u8]| matches!(address, [1, 1, 1, 1, 1, 187] | [1, 0, 0, 1, 1, 187]);
+    let observed = requests.lock().unwrap();
+    assert!(observed.iter().any(|address| is_cloudflare_doh(address)));
     assert!(
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|address| address.ends_with(&443u16.to_be_bytes()))
+        observed.iter().all(|address| {
+            !address.ends_with(&53u16.to_be_bytes()) && !address.ends_with(&853u16.to_be_bytes())
+        }),
+        "external DNS appeared on the proxy chain: {observed:?}"
     );
+    drop(observed);
     println!(
         "Guest DNS reached the selected SOCKS node: {}",
         String::from_utf8_lossy(&output.stdout).trim()
@@ -308,12 +312,18 @@ fn guest_dns_tcp_proxy_switch_and_fail_closed() {
     let output = ssh(
         port,
         &key,
-        r#""$HOME/.local/bin/guest-test-helper" network connect 1.1.1.1:80 "GET / HTTP/1.0"",
+        r#""$HOME/.local/bin/guest-test-helper" network connect 1.1.1.1:80 "GET / HTTP/1.0""#,
     );
     assert!(
         !output.status.success(),
         "traffic bypassed the failed upstream"
     );
+    let output = ssh(
+        port,
+        &key,
+        r#""$HOME/.local/bin/guest-test-helper" network resolve example.net"#,
+    );
+    assert!(!output.status.success(), "DNS bypassed the failed upstream");
     println!("Failed upstream did not fall back to direct");
     drop(gateway);
     let gateway = Gateway::start(
@@ -334,7 +344,7 @@ fn guest_dns_tcp_proxy_switch_and_fail_closed() {
     let output = ssh(
         port,
         &key,
-        r#""$HOME/.local/bin/guest-test-helper" network connect 1.1.1.1:80 "GET / HTTP/1.0"",
+        r#""$HOME/.local/bin/guest-test-helper" network connect 1.1.1.1:80 "GET / HTTP/1.0""#,
     );
     assert!(
         !output.status.success(),

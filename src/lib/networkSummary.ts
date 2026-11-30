@@ -15,7 +15,7 @@ export interface NetSummary {
 }
 
 /** Checks in dependency order: an earlier failure usually explains later ones. */
-const ORDER = ["route", "gateway", "dns", "transport", "boundary", "exit", "timezone", "identity", "language", "browser", "browserLive"];
+const ORDER = ["route", "gateway", "dns", "dnsLeak", "transport", "boundary", "exit", "timezone", "identity", "language", "browser", "webrtcLeak", "browserLive"];
 
 const rank = (id: string) => {
   const index = ORDER.indexOf(id);
@@ -27,6 +27,7 @@ const REASON: Record<string, string> = {
   route: "a node in the route is unreachable",
   gateway: "the gateway is not connected",
   dns: "names do not resolve",
+  dnsLeak: "DNS leak protection is not confirmed",
   transport: "connections through the route fail",
   boundary: "traffic isolation is not confirmed",
   exit: "the exit location is not confirmed",
@@ -34,6 +35,7 @@ const REASON: Record<string, string> = {
   identity: "the VM's hostname or account is unknown",
   language: "the VM's language is unknown",
   browser: "Chrome's installed settings do not match",
+  webrtcLeak: "Chrome WebRTC leak protection did not pass",
   browserLive: "Chrome runs on older settings",
 };
 
@@ -75,7 +77,7 @@ export function checkFix(check: NetworkCheckItem): { label: string; target: FixT
     return { label: "Fix in Region", target: "region" };
   }
   // The browser's own settings and its live state are managed on the Chrome page.
-  if (check.id === "browser" || check.id === "browserLive") {
+  if (check.id === "browser" || check.id === "browserLive" || check.id === "webrtcLeak") {
     return { label: "Open browser environment", target: "browser" };
   }
   if (check.id === "route" || check.id === "exit") return { label: "Open route settings", target: "route" };
@@ -197,7 +199,7 @@ export function networkGuidance(status: NetworkStatus | null, summary: NetSummar
       explanation: t("network.guide.region.body"),
     };
   }
-  if (id === "browser" || id === "browserLive") {
+  if (id === "browser" || id === "browserLive" || id === "webrtcLeak") {
     return {
       headline: t("network.guide.browser.head"),
       explanation: t("network.guide.browser.body"),

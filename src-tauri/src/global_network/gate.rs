@@ -21,6 +21,15 @@ use crate::network_health::HoldCheck;
 impl GlobalNetwork {
     // --------------------------------------------------------------- gate
 
+    pub(crate) fn verified_dns_probe(&self, probe: Option<u32>) -> bool {
+        probe.is_some_and(|key| {
+            self.runtime()
+                .gateway
+                .as_ref()
+                .is_some_and(|gateway| gateway.verified_dns_probe(key))
+        })
+    }
+
     pub fn begin_install(&self) {
         let mut runtime = self.runtime();
         runtime

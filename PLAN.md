@@ -60,10 +60,16 @@ credentials, request payloads, and complete command arguments.
 The VM's only network interface connects to the host gateway. The macOS and Windows apps use
 the host system route for direct transport and the first hop of a proxy chain. The desktop
 converts legacy adapter bindings to the system route on startup. Outbound verification and
-diagnostic requests use the candidate or saved route they describe. Guest UDP DNS travels
-through that route using DNS over HTTPS. The gateway forwards public IPv4 traffic, drops
-private destinations and IPv6 traffic, and returns no IPv6 address records for guest DNS.
-The guest keeps IPv6 loopback.
+diagnostic requests use the candidate or saved route they describe. The gateway handles
+guest DNS on UDP and TCP port 53 using only Cloudflare's IPv4 DoH endpoints through that
+route. It blocks standard DoT and DoQ on port 853. The gateway forwards public IPv4 traffic,
+drops private destinations and IPv6 traffic, and returns no IPv6 address records for guest DNS.
+The guest keeps IPv6 loopback. Each full or guest connectivity check matches its
+fresh DNS query to the gateway's DoH observation and verifies that TCP 853 is
+unreachable. The unlisted UDP DNS check applies during restricted verification.
+Chrome must use the guest resolver and block non-proxied WebRTC UDP. A temporary
+local Chrome page checks for literal IPs in ICE candidates without an external
+STUN or TURN server when Chrome is observable.
 
 ### Route changes
 

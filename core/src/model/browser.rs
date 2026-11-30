@@ -81,6 +81,9 @@ pub struct BrowserEnvironmentProbe {
     pub observed: Option<BrowserEnvironmentState>,
     /// Why the live browser has no observation, in a few words.
     pub live_detail: Option<String>,
+    /// Whether a live local ICE check exposed a literal IP address.
+    #[serde(default)]
+    pub webrtc_leak: Option<bool>,
     /// A problem with the installed settings (blocks: they must be right).
     pub error: Option<String>,
 }

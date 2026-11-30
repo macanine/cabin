@@ -96,6 +96,12 @@ its existing README, such as [ip-detection/README.md](ip-detection/README.md).
   addresses, and display labels. Compare interface index and usable IPv4 addresses
   independently of default-path events. Keep the probe and packet allowlist aligned through
   `vm/src/network_probe_targets.rs`.
+- Resolve guest UDP and TCP DNS through Cloudflare DoH over the selected upstream. Keep TCP
+  fallback for truncated UDP replies inside the gateway and block external DNS ports 53 and
+  853. The guest applies Chrome's DNS and WebRTC policies before authorization.
+  Match a fresh DNS query to the gateway's DoH observation. Check unlisted UDP DNS
+  only while verification traffic is restricted. A literal IP in the local ICE
+  probe blocks authorization when Chrome is observable.
 - Observe the exit through the gateway listener. `ip-detection` follows
   [its documented provider order](ip-detection/README.md#provider-order). Publish the
   address first, cache the classification by IP, and discard observations when the path

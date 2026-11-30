@@ -5,6 +5,8 @@
 //! format as the former Python controller so existing machines can migrate.
 
 mod cdp;
+mod privacy;
+pub(crate) use privacy::{ensure_network_privacy, installed_network_privacy};
 mod process;
 pub(crate) use process::chrome_log_path;
 mod profile;
@@ -82,7 +84,9 @@ pub fn main(args: &[String]) -> std::result::Result<i32, Box<dyn std::error::Err
         } else {
             1
         }),
-        _ => Err("usage: browser run|verify|audit|navigate|paste|close|status|ready|log-tail".into()),
+        _ => {
+            Err("usage: browser run|verify|audit|navigate|paste|close|status|ready|log-tail".into())
+        }
     }
 }
 
@@ -551,10 +555,16 @@ fn audit(options: &Options) -> std::result::Result<i32, Box<dyn std::error::Erro
         "live": "notRunning",
         "observed": Value::Null,
         "liveDetail": Value::Null,
+        "webrtcLeak": Value::Null,
     });
     if enabled {
         let (live, observed, detail) = match profile.port() {
-            Ok(port) => observe_live(port),
+            Ok(port) => {
+                let webrtc = std::thread::spawn(move || privacy::webrtc_exposes_ip(port));
+                let live = observe_live(port);
+                result["webrtcLeak"] = json!(webrtc.join().ok().flatten());
+                live
+            }
             Err(error) => ("unavailable", None, Some(error.to_string())),
         };
         result["live"] = json!(live);

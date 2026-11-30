@@ -111,20 +111,25 @@ fn accept_proxy(listener: &TcpListener) -> TcpStream {
     stream
 }
 
-struct GuestTcp {
+pub(super) struct GuestTcp {
     port: u16,
-    seq: u32,
+    pub(super) seq: u32,
     ack: u32,
+    target: (Ipv4Addr, u16),
 }
 
 impl GuestTcp {
     fn start(link: &mut UnixStream, port: u16) -> Self {
+        Self::start_to(link, port, (PUBLIC_PROBE_V4, 443))
+    }
+
+    pub(super) fn start_to(link: &mut UnixStream, port: u16, target: (Ipv4Addr, u16)) -> Self {
         write_frame(
             link,
             &frame(
                 GATEWAY_MAC,
                 ETH_IPV4,
-                &tcp_syn(GUEST_IP, port, PUBLIC_PROBE_V4, 443),
+                &tcp_syn(GUEST_IP, port, target.0, target.1),
             ),
         )
         .unwrap();
@@ -138,15 +143,16 @@ impl GuestTcp {
             port,
             seq: 1001,
             ack,
+            target,
         };
         guest.send(link, &[]);
         guest
     }
 
-    fn send(&self, link: &mut UnixStream, data: &[u8]) {
+    pub(super) fn send(&self, link: &mut UnixStream, data: &[u8]) {
         let packet = tcp_segment(
             (GUEST_IP, self.port),
-            (PUBLIC_PROBE_V4, 443),
+            self.target,
             self.seq,
             self.ack,
             0x18,
@@ -155,9 +161,9 @@ impl GuestTcp {
         write_frame(link, &frame(GATEWAY_MAC, ETH_IPV4, &packet)).unwrap();
     }
 
-    fn receive(&mut self, link: &mut UnixStream, expected: &[u8]) {
+    pub(super) fn receive(&mut self, link: &mut UnixStream, mut expected: &[u8]) {
         let mut reply = Vec::new();
-        loop {
+        while !expected.is_empty() {
             read_frame(link, &mut reply).unwrap();
             let (_, tcp) = tcp_packet(&reply[14..]).unwrap();
             assert_eq!(&tcp[2..4], &self.port.to_be_bytes());
@@ -165,11 +171,11 @@ impl GuestTcp {
             if payload.is_empty() {
                 continue;
             }
-            assert_eq!(payload, expected);
+            assert!(expected.starts_with(payload));
+            expected = &expected[payload.len()..];
             self.ack = u32::from_be_bytes(tcp[4..8].try_into().unwrap())
                 .wrapping_add(payload.len() as u32);
             self.send(link, &[]);
-            return;
         }
     }
 }

@@ -2,6 +2,7 @@
 //! length-prefixed QEMU stream framing.
 
 use super::{GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC, MTU, NETMASK};
+use crate::network_probe_targets::DNS_TLS_PORT;
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -250,6 +251,12 @@ pub fn handle_frame(frame: &[u8], dns: &[Ipv4Addr]) -> Action {
             let packet = &payload[..total];
             let protocol = packet[9];
             let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+            // Reject the standard DoT/DoQ port before the TCP stack can answer a SYN.
+            if matches!(protocol, 6 | 17)
+                && packet.get(header + 2..header + 4) == Some(&DNS_TLS_PORT.to_be_bytes())
+            {
+                return Action::Drop;
+            }
             // DHCP to the gateway (broadcast before the VM has an address).
             if protocol == 17 && packet.len() >= header + 8 {
                 let dport = u16::from_be_bytes([packet[header + 2], packet[header + 3]]);

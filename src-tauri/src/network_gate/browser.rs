@@ -118,6 +118,76 @@ pub fn browser_needs_follow(browser: &BrowserEnvironmentProbe, guest: &GuestNetw
     machine_differs || installed_differs
 }
 
+pub(super) fn webrtc_check(
+    guest: &GuestNetworkProbe,
+    browser: Option<&BrowserEnvironmentProbe>,
+) -> NetworkCheckItem {
+    let live = browser.and_then(|browser| browser.webrtc_leak);
+    let chrome_is_reachable = browser
+        .is_some_and(|browser| matches!(browser.live, BrowserLive::Observed | BrowserLive::Idle));
+    let applicable = guest.chrome_webrtc_protected.is_some() || live.is_some();
+    let (status, summary) = match (guest.chrome_webrtc_protected, live) {
+        (_, Some(true)) => (
+            NetworkCheckStatus::Fail,
+            "Chrome exposed an IP address in a live WebRTC ICE candidate",
+        ),
+        (Some(false), _) => (
+            NetworkCheckStatus::Fail,
+            "Chrome must use the managed WebRTC policy that blocks non-proxied UDP",
+        ),
+        (Some(true), Some(false)) => (
+            NetworkCheckStatus::Pass,
+            "Chrome blocks non-proxied WebRTC UDP and exposed no IP address in the live ICE check",
+        ),
+        (Some(true), None) if chrome_is_reachable => (
+            NetworkCheckStatus::Unknown,
+            "Chrome is running but the live WebRTC ICE check did not finish",
+        ),
+        (Some(true), None) => (
+            NetworkCheckStatus::Pass,
+            "Chrome's WebRTC policy blocks non-proxied UDP. No live ICE result was available.",
+        ),
+        (None, Some(false)) => (
+            NetworkCheckStatus::Unknown,
+            "Chrome's installed WebRTC policy could not be confirmed",
+        ),
+        (None, None) => (
+            NetworkCheckStatus::Skipped,
+            "Managed Chrome is not installed",
+        ),
+    };
+    item(
+        "webrtcLeak",
+        "WebRTC leak protection",
+        NetworkCheckCategory::Environment,
+        status,
+        applicable,
+        summary,
+        vec![
+            evidence(
+                "Chrome policy",
+                match guest.chrome_webrtc_protected {
+                    Some(true) => "non-proxied UDP blocked",
+                    Some(false) => "required policy missing or different",
+                    None => "unconfirmed",
+                },
+                "guest policy",
+                guest.checked_at,
+            ),
+            evidence(
+                "Live ICE candidates",
+                match live {
+                    Some(true) => "IP address exposed",
+                    Some(false) => "no literal IP address",
+                    None => "not observed",
+                },
+                "local Chrome probe",
+                guest.checked_at,
+            ),
+        ],
+    )
+}
+
 /// The browser's two checks.
 ///
 /// `browser` (required): the installed profile matches the configuration and
@@ -289,6 +359,7 @@ mod tests {
                 gateway_running: true,
                 gateway_connected: true,
                 guest,
+                dns_via_gateway: true,
                 require_closed_boundary: true,
                 browser: Some(browser),
                 exits: &samples,
@@ -317,6 +388,7 @@ mod tests {
                 live,
                 observed: None,
                 live_detail: Some(detail.into()),
+                webrtc_leak: None,
                 error: None,
             };
             let report = browser_report(&guest, &browser);
@@ -338,6 +410,7 @@ mod tests {
             live: BrowserLive::Observed,
             observed: Some(browser_state("Asia/Tokyo")),
             live_detail: None,
+            webrtc_leak: None,
             error: None,
         };
         let report = browser_report(&guest, &browser);
@@ -365,6 +438,7 @@ mod tests {
             live: BrowserLive::NotRunning,
             observed: None,
             live_detail: None,
+            webrtc_leak: None,
             error: None,
         };
         let report = browser_report(&guest, &browser);
@@ -383,6 +457,7 @@ mod tests {
             live: BrowserLive::NotRunning,
             observed: None,
             live_detail: None,
+            webrtc_leak: None,
             error: None,
         };
         let report = browser_report(&guest, &browser);
@@ -411,6 +486,7 @@ mod tests {
             live: BrowserLive::Idle,
             observed: None,
             live_detail: Some("Chrome's pages are asleep".into()),
+            webrtc_leak: None,
             error: None,
         };
         let awake = BrowserEnvironmentProbe {
@@ -432,5 +508,37 @@ mod tests {
         assert_eq!(normalized_language("C"), "en-us");
         assert_eq!(normalized_language("POSIX"), "en-us");
         assert_eq!(normalized_language("en_US.UTF-8"), "en-us");
+    }
+
+    #[test]
+    fn a_live_webrtc_leak_or_missing_policy_blocks_the_gate() {
+        let mut guest = probe("203.0.113.8", "America/New_York");
+        let mut chrome = BrowserEnvironmentProbe {
+            enabled: true,
+            expected: browser_state("America/New_York"),
+            installed: Some(browser_state("America/New_York")),
+            webrtc_leak: Some(true),
+            ..BrowserEnvironmentProbe::default()
+        };
+        guest.chrome_webrtc_protected = Some(true);
+        let failed = browser_report(&guest, &chrome);
+        assert!(!failed.can_open);
+        assert_eq!(
+            check(&failed, "webrtcLeak").status,
+            NetworkCheckStatus::Fail
+        );
+
+        chrome.webrtc_leak = Some(false);
+        guest.chrome_webrtc_protected = Some(false);
+        assert!(!browser_report(&guest, &chrome).can_open);
+
+        guest.chrome_webrtc_protected = Some(true);
+        assert!(browser_report(&guest, &chrome).can_open);
+
+        chrome.live = BrowserLive::Idle;
+        chrome.webrtc_leak = None;
+        assert!(!browser_report(&guest, &chrome).can_open);
+        chrome.live = BrowserLive::NotRunning;
+        assert!(browser_report(&guest, &chrome).can_open);
     }
 }

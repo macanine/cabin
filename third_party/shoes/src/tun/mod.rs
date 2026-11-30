@@ -28,10 +28,13 @@ mod udp_manager;
 mod wake;
 
 pub use relay_gate::{RelayGate, RelayTicket};
+pub use tcp_conn::TcpConnection;
 pub use tun_server::TunServerConfig;
 pub use wake::loopback_udp_pair;
 
+use std::future::Future;
 use std::net::{SocketAddr, UdpSocket};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use log::{debug, info, warn};
@@ -49,6 +52,28 @@ use packet::PacketBuffer;
 use tcp_stack_direct::{NewTcpConnection, PACKET_QUEUE_CAPACITY, TcpStackDirect};
 use udp_manager::TunUdpManager;
 
+type LocalTcpHandler =
+    dyn Fn(TcpConnection) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
+
+/// A TCP service owned by the embedder, reachable only inside the packet stack.
+#[derive(Clone)]
+pub struct LocalTcpService {
+    port: u16,
+    handle: Arc<LocalTcpHandler>,
+}
+
+impl LocalTcpService {
+    pub fn new<F>(port: u16, handle: impl Fn(TcpConnection) -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            port,
+            handle: Arc::new(move |stream| Box::pin(handle(stream))),
+        }
+    }
+}
+
 /// Run the TUN server on `device` until `shutdown_rx` fires.
 ///
 /// This function:
@@ -63,6 +88,7 @@ async fn run_tun_server(
     resolver: Arc<dyn Resolver>,
     mut shutdown_rx: oneshot::Receiver<()>,
     gate: RelayGate,
+    local_tcp: Option<LocalTcpService>,
 ) -> std::io::Result<()> {
     config.resource_limits.validate()?;
     info!(
@@ -105,9 +131,24 @@ async fn run_tun_server(
                 let proxy_selector = proxy_selector.clone();
                 let resolver = resolver.clone();
                 let gate = gate.clone();
+                let local_tcp = local_tcp.clone();
 
                 connections.spawn(async move {
                     let remote_addr = new_conn.remote_addr;
+                    if let Some(service) =
+                        local_tcp.filter(|service| service.port == remote_addr.port())
+                    {
+                        let Some(_permit) = crate::resources::try_stream() else {
+                            return;
+                        };
+                        let _ = gate
+                            .run(|current| current == new_conn.epoch, async {
+                                new_conn.connection.control().establish_upstream();
+                                (service.handle)(new_conn.connection).await;
+                            })
+                            .await;
+                        return;
+                    }
                     let target = socket_addr_to_net_location(remote_addr);
 
                     debug!("Handling TCP connection to {:?}", target);
@@ -275,6 +316,7 @@ pub(crate) async fn run_tun_from_config_controlled(
     shutdown_rx: oneshot::Receiver<()>,
     resolver: Arc<dyn Resolver>,
     gate: RelayGate,
+    local_tcp: Option<LocalTcpService>,
 ) -> std::io::Result<()> {
     let mut tun_server_config = TunServerConfig::new()
         .mtu(config.mtu)
@@ -293,6 +335,7 @@ pub(crate) async fn run_tun_from_config_controlled(
         resolver,
         shutdown_rx,
         gate,
+        local_tcp,
     )
     .await
 }
@@ -313,6 +356,7 @@ mod tests {
             Arc::new(crate::resolver::NativeResolver::new()),
             rx,
             RelayGate::default(),
+            None,
         )
         .await
         .unwrap();

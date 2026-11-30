@@ -2,10 +2,12 @@
 //! held traffic, and the state shared by the gateway's threads.
 
 use super::EgressMode;
+use super::MTU;
 use super::chain::{Upstream, shoes_config};
-use super::dns::{Resolver, bound_dns, dns_ipv6_nodata, sanitize_dns_query};
+use super::dns::{Resolver, bound_dns, dns_ipv6_nodata, dns_question, sanitize_dns_query};
 use super::frame::{ipv4_udp, to_guest_frame, write_frame};
 use super::policy::{Lane, hold_packet, outbound_probe_tcp};
+use crate::network_probe_targets::{DNS_PROBE_LABELS, dns_probe_key};
 use crate::util::LockExt;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, UdpSocket};
@@ -13,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use shoes::embed::RelayGate;
+use shoes::embed::{LocalTcpService, RelayGate};
 
 use crate::sockets::UnixStream;
 use crate::transport::{Readiness, packet_pair};
@@ -31,12 +33,14 @@ impl Stack {
         device: UdpSocket,
         upstream: &Upstream,
         error: Arc<Mutex<Option<String>>>,
+        dns_service: LocalTcpService,
     ) -> Result<Self> {
         let stack = Self::with_config_dns(
             shoes_config(upstream)?,
             error.clone(),
             bound_dns(upstream)?,
             device,
+            Some(dns_service),
         )?;
         // Configuration and socket errors are reported by the stack thread.
         // Surface immediate failures before considering a switch successful.
@@ -55,7 +59,7 @@ impl Stack {
         error: Arc<Mutex<Option<String>>>,
         device: UdpSocket,
     ) -> Result<Self> {
-        Self::with_config_dns(config, error, None, device)
+        Self::with_config_dns(config, error, None, device, None)
     }
 
     fn with_config_dns(
@@ -63,6 +67,7 @@ impl Stack {
         error: Arc<Mutex<Option<String>>>,
         dns: Option<shoes::embed::BoundDns>,
         device: UdpSocket,
+        dns_service: Option<LocalTcpService>,
     ) -> Result<Self> {
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
         let gate = RelayGate::default();
@@ -78,7 +83,17 @@ impl Stack {
                     .and_then(|runtime| {
                         runtime
                             .block_on(async {
-                                if let Some(dns) = dns {
+                                if let Some(service) = dns_service {
+                                    shoes::embed::run_tun_controlled_with_tcp_service(
+                                        &config,
+                                        shutdown_rx,
+                                        stack_gate,
+                                        dns,
+                                        device,
+                                        service,
+                                    )
+                                    .await
+                                } else if let Some(dns) = dns {
                                     shoes::embed::run_tun_controlled_with_bound_dns(
                                         &config,
                                         shutdown_rx,
@@ -172,11 +187,13 @@ pub(super) struct GuestEgress {
     pub(super) held_packets: VecDeque<Vec<u8>>,
     pub(super) held_dns: VecDeque<DnsRequest>,
     pub(super) dns_inflight: usize,
+    pub(super) verified_dns_probes: VecDeque<u32>,
 }
 
 impl GuestEgress {
     pub(super) fn invalidate_lanes(&mut self) {
         self.dns_gate.suspend(|| {});
+        self.verified_dns_probes.clear();
         self.probe_flows.clear();
     }
 
@@ -439,14 +456,36 @@ impl Shared {
             .spawn(move || {
                 let answer = resolver.lookup(&ticket, &query);
                 let mut egress = shared.egress.locked();
-                if let Some(answer) = answer
+                if let Some(mut answer) = answer
                     && ticket.is_current()
                 {
+                    if answer.len() > MTU - 28 {
+                        // Return the question with TC set so the guest can retry over TCP.
+                        let question_end = dns_question(&query).map_or(12, |(end, _, _)| end);
+                        answer.truncate(question_end);
+                        answer[2] |= 0x02;
+                        answer[6..12].fill(0);
+                    }
                     let packet = ipv4_udp(dst, src, 53, port, &answer);
-                    if shared.write_guest(&to_guest_frame(&packet)) && counted {
-                        shared
-                            .rx_bytes
-                            .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                    if shared.write_guest(&to_guest_frame(&packet)) {
+                        if counted {
+                            shared
+                                .rx_bytes
+                                .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                        }
+                        let name_end = 12 + DNS_PROBE_LABELS.len();
+                        if query.get(12..name_end) == Some(DNS_PROBE_LABELS)
+                            && query.get(name_end..name_end + 4) == Some(&[0, 1, 0, 1])
+                            && answer[2] & 2 == 0
+                            && answer[3] & 0x0f == 0
+                            && answer[6..8] != [0, 0]
+                        {
+                            let key = dns_probe_key(port, u16::from_be_bytes([query[0], query[1]]));
+                            if egress.verified_dns_probes.len() == DNS_INFLIGHT {
+                                egress.verified_dns_probes.pop_front();
+                            }
+                            egress.verified_dns_probes.push_back(key);
+                        }
                     }
                 }
                 egress.dns_inflight -= 1;
@@ -496,10 +535,15 @@ impl GatewayStacks {
             let slot = &mut self.active[lane as usize];
             if slot.is_none() {
                 *shared.error.locked() = None;
+                let resolver = shared.resolver.locked().clone().ok_or_else(|| {
+                    Error::Message("No DNS resolver for the selected upstream".into())
+                })?;
+                let dns_gate = shared.egress.locked().dns_gate.clone();
                 let started = Stack::start(
                     shared.paths[lane as usize].stack.try_clone()?,
                     upstream,
                     shared.error.clone(),
+                    resolver.tcp_service(dns_gate),
                 );
                 *slot = Some(started?);
             }

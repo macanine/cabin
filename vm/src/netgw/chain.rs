@@ -101,6 +101,15 @@ pub(super) fn shoes_config_blocking(upstream: &Upstream, blocked_masks: &[&str])
     if !blocked_masks.is_empty() {
         rules.push(Value::Mapping(block));
     }
+    // Guest DNS is handled before the proxy selector. Keep any DNS packets
+    // that reach the selector from leaving the host as plain DNS or DoT/DoQ.
+    let mut dns = Mapping::new();
+    dns.insert(
+        string("masks"),
+        Value::Sequence(vec![string("0.0.0.0/0:53"), string("0.0.0.0/0:853")]),
+    );
+    dns.insert(string("action"), string("block"));
+    rules.push(Value::Mapping(dns));
     rules.push(Value::Mapping(allow));
     let mut tun = Mapping::new();
     tun.insert(string("device_fd"), Value::Number(0.into()));

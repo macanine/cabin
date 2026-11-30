@@ -42,6 +42,10 @@ pub(super) fn probe(ip: &str, zone: &str) -> GuestNetworkProbe {
         language: Some("en_US.UTF-8".into()),
         dns_ok: true,
         dns_ms: Some(2),
+        dns_probe: Some(1),
+        dns_tls_blocked: Some(true),
+        chrome_system_dns: None,
+        chrome_webrtc_protected: None,
         connect_ok: true,
         connect_ms: Some(3),
         https_ok: true,
@@ -51,7 +55,7 @@ pub(super) fn probe(ip: &str, zone: &str) -> GuestNetworkProbe {
         ipv6_blocked: true,
         private_blocked: true,
         unlisted_blocked: Some(true),
-        udp_blocked: true,
+        udp_blocked: Some(true),
         error: None,
     }
 }
@@ -87,6 +91,7 @@ pub(super) fn exit_report(
             gateway_running: true,
             gateway_connected: true,
             guest,
+            dns_via_gateway: true,
             require_closed_boundary: true,
             browser: None,
             exits: samples,

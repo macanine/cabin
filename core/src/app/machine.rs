@@ -172,7 +172,8 @@ impl App {
     }
 
     pub fn ensure_ipv4_network(&self) -> Result<()> {
-        crate::guest_ipv4::ensure(&self.ctx, &self.ops)
+        crate::guest_ipv4::ensure(&self.ctx, &self.ops)?;
+        crate::browser::ensure_network_privacy(&self.ctx, &self.ops)
     }
 
     fn snapshot_with_agents(&self, agents: Vec<AgentStatus>) -> Result<AppSnapshot> {

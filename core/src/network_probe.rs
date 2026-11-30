@@ -13,9 +13,11 @@ use crate::util::now_millis;
 
 #[path = "../../vm/src/network_probe_targets.rs"]
 mod targets;
-use targets::{ALTERNATE_HTTPS_URL, ALTERNATE_PROBE_V4, HTTPS_URL, PUBLIC_PROBE_V4};
+use targets::{
+    ALTERNATE_HTTPS_URL, ALTERNATE_PROBE_V4, DNS_PROBE_LABELS, DNS_PROBE_NAME, DNS_TLS_PORT,
+    HTTPS_URL, PUBLIC_PROBE_V4, dns_probe_key,
+};
 
-const DNS_NAME: &str = "one.one.one.one";
 const PUBLIC_V6: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
 const METADATA_V4: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
 const PRIVATE_V4: Ipv4Addr = Ipv4Addr::new(192, 168, 50, 1);
@@ -29,7 +31,7 @@ fn resolve_with_timeout(timeout: Duration) -> (bool, Option<u32>) {
     let (reply, wait) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = reply.send(
-            (DNS_NAME, 443)
+            (DNS_PROBE_NAME, 443)
                 .to_socket_addrs()
                 .map(|mut addresses| addresses.any(|address| address.is_ipv4())),
         );
@@ -76,9 +78,14 @@ fn observe_transport(url: &str, ip: Ipv4Addr) -> TransportObservation {
             return Err(format!("{url} returned HTTP {}", response.status()));
         }
         let mut bytes = Vec::new();
-        response.into_reader().take(32 * 1024).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+        response
+            .into_reader()
+            .take(32 * 1024)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
         let (ip, location) = parse_trace(&String::from_utf8_lossy(&bytes));
-        ip.zip(location).ok_or_else(|| format!("{url} did not report a public IPv4 address and country"))
+        ip.zip(location)
+            .ok_or_else(|| format!("{url} did not report a public IPv4 address and country"))
     })();
     let https_ms = elapsed_ms(started);
     let (connect_ok, connect_ms) = connect.join().unwrap_or_default();
@@ -92,10 +99,14 @@ fn observe_transport(url: &str, ip: Ipv4Addr) -> TransportObservation {
 
 fn probe_transport() -> TransportObservation {
     let primary = observe_transport(HTTPS_URL, PUBLIC_PROBE_V4);
-    let Err(primary_error) = &primary.exit else { return primary };
+    let Err(primary_error) = &primary.exit else {
+        return primary;
+    };
     let mut alternate = observe_transport(ALTERNATE_HTTPS_URL, ALTERNATE_PROBE_V4);
     if let Err(alternate_error) = &alternate.exit {
-        alternate.exit = Err(format!("{primary_error}. Alternate probe: {alternate_error}"));
+        alternate.exit = Err(format!(
+            "{primary_error}. Alternate probe: {alternate_error}"
+        ));
     }
     alternate
 }
@@ -128,30 +139,49 @@ fn public_v4(value: &str) -> Option<String> {
     (!private).then(|| address.to_string())
 }
 
-fn dns_query() -> Vec<u8> {
-    let mut query = vec![0u8; 12 + 17 + 4];
-    query[0..2].copy_from_slice(&0x5a17u16.to_be_bytes());
-    query[2] = 1;
-    query[4..6].copy_from_slice(&1u16.to_be_bytes());
-    let mut index = 12;
-    for label in ["blocked", "invalid"] {
-        query[index] = label.len() as u8;
-        index += 1;
-        query[index..index + label.len()].copy_from_slice(label.as_bytes());
-        index += label.len();
-    }
-    query[index] = 0;
-    query[index + 1..index + 3].copy_from_slice(&1u16.to_be_bytes());
-    query[index + 3..index + 5].copy_from_slice(&1u16.to_be_bytes());
+fn dns_query(id: u16, labels: &[u8]) -> Vec<u8> {
+    let mut query = id.to_be_bytes().to_vec();
+    query.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    query.extend_from_slice(labels);
+    query.extend_from_slice(&[0, 1, 0, 1]);
     query
 }
+
+fn dns_probe(timeout: Duration) -> Option<u32> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((PUBLIC_PROBE_V4, 53)).ok()?;
+    socket.set_read_timeout(Some(timeout)).ok()?;
+    let port = socket.local_addr().ok()?.port();
+    let nonce = uuid::Uuid::new_v4();
+    let id = u16::from_be_bytes([nonce.as_bytes()[0], nonce.as_bytes()[1]]);
+    let query = dns_query(id, DNS_PROBE_LABELS);
+    socket.send(&query).ok()?;
+    let mut reply = [0u8; 1472];
+    let length = socket.recv(&mut reply).ok()?;
+    let answer = &reply[..length];
+    (answer.len() >= query.len()
+        && answer[..2] == id.to_be_bytes()
+        && answer[2] & 0xfa == 0x80
+        && answer[3] & 0x0f == 0
+        && answer[4..6] == [0, 1]
+        && answer[6..8] != [0, 0]
+        && answer[12..query.len()].eq_ignore_ascii_case(&query[12..]))
+    .then(|| dns_probe_key(port, id))
+}
+
+const UNLISTED_DNS_LABELS: &[u8] = b"\x07blocked\x07invalid\x00";
 
 fn udp_blocked(timeout: Duration) -> bool {
     let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
         return false;
     };
     if socket.set_read_timeout(Some(timeout)).is_err()
-        || socket.send_to(&dns_query(), (PUBLIC_PROBE_V4, 53)).is_err()
+        || socket
+            .send_to(
+                &dns_query(0x5a17, UNLISTED_DNS_LABELS),
+                (PUBLIC_PROBE_V4, 53),
+            )
+            .is_err()
     {
         return false;
     }
@@ -184,9 +214,14 @@ pub fn probe(environment: EnvironmentState, check_closed_boundary: bool) -> Gues
         blocked_ipv4(METADATA_V4) && blocked_ipv4(PRIVATE_V4) && blocked_ipv4(GATEWAY_V4)
     });
     let public_port = check_closed_boundary.then(|| std::thread::spawn(blocked_public_port));
-    let udp = std::thread::spawn(move || udp_blocked(boundary_timeout));
-    let handles = [ipv6, ipv4, udp];
+    let udp =
+        check_closed_boundary.then(|| std::thread::spawn(move || udp_blocked(boundary_timeout)));
+    let dns_tls = std::thread::spawn(move || {
+        !connect_with_timeout((PUBLIC_PROBE_V4, DNS_TLS_PORT).into(), boundary_timeout).0
+    });
+    let handles = [ipv6, ipv4];
     let dns = std::thread::spawn(|| resolve_with_timeout(Duration::from_secs(3)));
+    let routed_dns = std::thread::spawn(|| dns_probe(Duration::from_secs(3)));
     let transport = probe_transport();
     let (public_ip, trace_location, error) = match transport.exit {
         Ok((ip, location)) => (Some(ip), Some(location), None),
@@ -200,7 +235,9 @@ pub fn probe(environment: EnvironmentState, check_closed_boundary: bool) -> Gues
     let private_blocked = boundary.next().unwrap_or(false);
     let unlisted_blocked = public_port.map(|probe| probe.join().unwrap_or(false));
     let (dns_ok, dns_ms) = dns.join().unwrap_or_default();
-    let udp_blocked = boundary.next().unwrap_or(false);
+    let udp_blocked = udp.and_then(|probe| probe.join().ok());
+    let dns_probe = routed_dns.join().ok().flatten();
+    let (chrome_system_dns, chrome_webrtc_protected) = crate::browser::installed_network_privacy();
     let hostname = std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|text| text.trim().to_string())
@@ -226,6 +263,10 @@ pub fn probe(environment: EnvironmentState, check_closed_boundary: bool) -> Gues
         language,
         dns_ok,
         dns_ms,
+        dns_probe,
+        dns_tls_blocked: dns_tls.join().ok(),
+        chrome_system_dns,
+        chrome_webrtc_protected,
         connect_ok: transport.connect_ok,
         connect_ms: transport.connect_ms,
         https_ok: public_ip.is_some(),
@@ -263,7 +304,7 @@ mod tests {
 
     #[test]
     fn boundary_query_has_one_fixed_question() {
-        let query = dns_query();
+        let query = dns_query(0x5a17, UNLISTED_DNS_LABELS);
         assert_eq!(u16::from_be_bytes([query[4], query[5]]), 1);
         assert!(query.windows(7).any(|part| part == b"blocked"));
         assert!(query.windows(7).any(|part| part == b"invalid"));
