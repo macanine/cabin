@@ -564,47 +564,16 @@ mod tests {
 
     #[test]
     fn independent_exit_samples_are_required_for_a_pass() {
-        let route = NetworkRoute::default();
         let guest = probe("203.0.113.8", "America/New_York");
-        let samples = vec![
+        let samples = [
             Ok(geo("one", "203.0.113.8", "America/New_York")),
             Ok(geo("two", "203.0.113.8", "America/New_York")),
         ];
-        let report = evaluate_report(
-            CheckInputs {
-                route: &route,
-                profile_revision: None,
-                route_check: None,
-                gateway_running: true,
-                gateway_connected: true,
-                guest: &guest,
-                dns_via_gateway: true,
-                require_closed_boundary: true,
-                browser: None,
-                exits: &samples,
-                exit_policy_error: None,
-            },
-            1,
-        );
+        let report = exit_report(&guest, &samples);
         assert!(report.can_open);
         assert_eq!(report.passed_required, report.total_required);
 
-        let partial = evaluate_report(
-            CheckInputs {
-                route: &route,
-                profile_revision: None,
-                route_check: None,
-                gateway_running: true,
-                gateway_connected: true,
-                guest: &guest,
-                dns_via_gateway: true,
-                require_closed_boundary: true,
-                browser: None,
-                exits: &samples[..1],
-                exit_policy_error: None,
-            },
-            1,
-        );
+        let partial = exit_report(&guest, &samples[..1]);
         assert!(!partial.can_open);
         assert_eq!(
             partial
@@ -620,7 +589,7 @@ mod tests {
     #[test]
     fn a_time_zone_mismatch_keeps_the_gate_closed() {
         let guest = probe("203.0.113.8", "Asia/Tokyo");
-        let samples = vec![
+        let samples = [
             Ok(geo("one", "203.0.113.8", "America/New_York")),
             Ok(geo("two", "203.0.113.8", "America/New_York")),
         ];
@@ -640,7 +609,7 @@ mod tests {
         let mut guest = probe("203.0.113.8", "America/New_York");
         guest.udp_blocked = None;
         guest.unlisted_blocked = None;
-        let samples = vec![
+        let samples = [
             Ok(geo("one", "203.0.113.8", "America/New_York")),
             Ok(geo("two", "203.0.113.8", "America/New_York")),
         ];
@@ -648,17 +617,9 @@ mod tests {
         let evaluate = |dns_via_gateway| {
             evaluate_report(
                 CheckInputs {
-                    route: &route,
-                    profile_revision: None,
-                    route_check: None,
-                    gateway_running: true,
-                    gateway_connected: true,
-                    guest: &guest,
-                    dns_via_gateway,
                     require_closed_boundary: false,
-                    browser: None,
-                    exits: &samples,
-                    exit_policy_error: None,
+                    dns_via_gateway,
+                    ..check_inputs(&route, &guest, &samples)
                 },
                 1,
             )

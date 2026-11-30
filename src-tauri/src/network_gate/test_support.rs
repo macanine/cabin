@@ -79,24 +79,29 @@ pub(super) fn geo(source: &str, ip: &str, zone: &str) -> GeoInfo {
     }
 }
 
+pub(super) fn check_inputs<'a>(
+    route: &'a NetworkRoute,
+    guest: &'a GuestNetworkProbe,
+    exits: &'a [Result<GeoInfo, String>],
+) -> CheckInputs<'a> {
+    CheckInputs {
+        route,
+        profile_revision: None,
+        route_check: None,
+        gateway_running: true,
+        gateway_connected: true,
+        guest,
+        dns_via_gateway: true,
+        require_closed_boundary: true,
+        browser: None,
+        exits,
+        exit_policy_error: None,
+    }
+}
+
 pub(super) fn exit_report(
     guest: &GuestNetworkProbe,
     samples: &[Result<GeoInfo, String>],
 ) -> NetworkCheckReport {
-    evaluate_report(
-        CheckInputs {
-            route: &NetworkRoute::default(),
-            profile_revision: None,
-            route_check: None,
-            gateway_running: true,
-            gateway_connected: true,
-            guest,
-            dns_via_gateway: true,
-            require_closed_boundary: true,
-            browser: None,
-            exits: samples,
-            exit_policy_error: None,
-        },
-        1,
-    )
+    evaluate_report(check_inputs(&NetworkRoute::default(), guest, samples), 1)
 }

@@ -750,10 +750,14 @@ impl Drop for Resolver {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::path::Path;
     use std::time::Instant;
 
     use super::*;
-    use crate::netgw::EgressMode;
+    use crate::netgw::frame::{ETH_IPV4, ipv4_udp, read_frame, write_frame};
+    use crate::netgw::testutil::frame;
+    use crate::netgw::{EgressMode, GATEWAY_MAC, GUEST_IP, Gateway};
+    use crate::sockets::UnixStream;
     use shoes::embed::RelayGate;
 
     #[test]
@@ -1005,6 +1009,23 @@ resolver #2
             let endpoints = endpoints.iter().map(|server| server.url.clone()).collect();
             Resolver::start_with(&Upstream::Direct, endpoints, plain_tls).unwrap()
         }
+
+        fn connect_gateway(&self, socket: &Path, mode: EgressMode) -> (Gateway, UnixStream) {
+            let gateway = Gateway::start_closed(
+                socket,
+                Vec::new(),
+                Some(&Upstream::Direct),
+                (Ipv4Addr::LOCALHOST, 0).into(),
+            )
+            .unwrap();
+            *gateway.shared.resolver.locked() = Some(Arc::new(Self::resolver(&[self])));
+            gateway.set_egress_mode(mode);
+            let guest = UnixStream::connect(socket).unwrap();
+            guest
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            (gateway, guest)
+        }
     }
 
     fn a_query(id: u16) -> Vec<u8> {
@@ -1025,28 +1046,12 @@ resolver #2
 
     #[test]
     fn gateway_records_the_matching_doh_probe_only_for_the_current_policy() {
-        use crate::netgw::frame::{ETH_IPV4, ipv4_udp, read_frame, write_frame};
-        use crate::netgw::testutil::frame;
-        use crate::netgw::{GATEWAY_MAC, GUEST_IP, Gateway};
         use crate::network_probe_targets::{DNS_PROBE_LABELS, PUBLIC_PROBE_V4, dns_probe_key};
-        use crate::sockets::UnixStream;
 
         let server = FakeDoh::start(DohBehavior::Answer);
         let dir = crate::sockets::test_dir();
-        let socket = dir.join("net.sock");
-        let gateway = Gateway::start_closed(
-            &socket,
-            Vec::new(),
-            Some(&Upstream::Direct),
-            (Ipv4Addr::LOCALHOST, 0).into(),
-        )
-        .unwrap();
-        *gateway.shared.resolver.locked() = Some(Arc::new(FakeDoh::resolver(&[&server])));
-        gateway.set_egress_mode(EgressMode::Checking);
-        let mut guest = UnixStream::connect(&socket).unwrap();
-        guest
-            .set_read_timeout(Some(Duration::from_secs(4)))
-            .unwrap();
+        let (gateway, mut guest) =
+            server.connect_gateway(&dir.join("net.sock"), EgressMode::Checking);
         let mut query = a_query(7);
         query.truncate(12);
         query.extend_from_slice(DNS_PROBE_LABELS);
@@ -1068,28 +1073,11 @@ resolver #2
 
     #[test]
     fn gateway_answers_truncated_udp_dns_over_tcp_through_the_same_doh() {
-        use crate::netgw::frame::{ETH_IPV4, ipv4_udp, read_frame, write_frame};
         use crate::netgw::tests::GuestTcp;
-        use crate::netgw::testutil::frame;
-        use crate::netgw::{EgressMode, GATEWAY_MAC, GUEST_IP, Gateway};
-        use crate::sockets::UnixStream;
 
         let server = FakeDoh::start(DohBehavior::LargeAnswer);
         let dir = crate::sockets::test_dir();
-        let socket = dir.join("net.sock");
-        let gateway = Gateway::start_closed(
-            &socket,
-            Vec::new(),
-            Some(&Upstream::Direct),
-            (Ipv4Addr::LOCALHOST, 0).into(),
-        )
-        .unwrap();
-        *gateway.shared.resolver.locked() = Some(Arc::new(FakeDoh::resolver(&[&server])));
-        gateway.set_egress_mode(EgressMode::Open);
-        let mut guest = UnixStream::connect(socket).unwrap();
-        guest
-            .set_read_timeout(Some(Duration::from_secs(4)))
-            .unwrap();
+        let (gateway, mut guest) = server.connect_gateway(&dir.join("net.sock"), EgressMode::Open);
 
         // An older lease or an explicitly selected DNS address follows the same policy.
         let destination = Ipv4Addr::new(203, 0, 113, 53);

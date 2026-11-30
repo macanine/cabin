@@ -342,28 +342,29 @@ mod tests {
         }
     }
 
+    fn configured_browser() -> BrowserEnvironmentProbe {
+        let expected = browser_state("America/New_York");
+        BrowserEnvironmentProbe {
+            enabled: true,
+            installed: Some(expected.clone()),
+            expected,
+            ..BrowserEnvironmentProbe::default()
+        }
+    }
+
     fn browser_report(
         guest: &GuestNetworkProbe,
         browser: &BrowserEnvironmentProbe,
     ) -> NetworkCheckReport {
         let route = NetworkRoute::default();
-        let samples = vec![
+        let samples = [
             Ok(geo("one", "203.0.113.8", "America/New_York")),
             Ok(geo("two", "203.0.113.8", "America/New_York")),
         ];
         evaluate_report(
             CheckInputs {
-                route: &route,
-                profile_revision: None,
-                route_check: None,
-                gateway_running: true,
-                gateway_connected: true,
-                guest,
-                dns_via_gateway: true,
-                require_closed_boundary: true,
                 browser: Some(browser),
-                exits: &samples,
-                exit_policy_error: None,
+                ..check_inputs(&route, guest, &samples)
             },
             1,
         )
@@ -382,14 +383,9 @@ mod tests {
             (BrowserLive::Unavailable, "No page answered in time"),
         ] {
             let browser = BrowserEnvironmentProbe {
-                enabled: true,
-                expected: browser_state("America/New_York"),
-                installed: Some(browser_state("America/New_York")),
                 live,
-                observed: None,
                 live_detail: Some(detail.into()),
-                webrtc_leak: None,
-                error: None,
+                ..configured_browser()
             };
             let report = browser_report(&guest, &browser);
             assert!(report.can_open, "{live:?} must not block");
@@ -404,14 +400,9 @@ mod tests {
     fn an_open_browser_on_old_values_blocks() {
         let guest = probe("203.0.113.8", "America/New_York");
         let browser = BrowserEnvironmentProbe {
-            enabled: true,
-            expected: browser_state("America/New_York"),
-            installed: Some(browser_state("America/New_York")),
             live: BrowserLive::Observed,
             observed: Some(browser_state("Asia/Tokyo")),
-            live_detail: None,
-            webrtc_leak: None,
-            error: None,
+            ..configured_browser()
         };
         let report = browser_report(&guest, &browser);
         assert!(!report.can_open);
@@ -432,14 +423,8 @@ mod tests {
     fn installed_settings_that_differ_still_block() {
         let guest = probe("203.0.113.8", "America/New_York");
         let browser = BrowserEnvironmentProbe {
-            enabled: true,
-            expected: browser_state("America/New_York"),
             installed: Some(browser_state("Asia/Tokyo")),
-            live: BrowserLive::NotRunning,
-            observed: None,
-            live_detail: None,
-            webrtc_leak: None,
-            error: None,
+            ..configured_browser()
         };
         let report = browser_report(&guest, &browser);
         assert!(!report.can_open);
@@ -450,16 +435,7 @@ mod tests {
     fn browser_evidence_explains_a_hidden_machine_mismatch() {
         let mut guest = probe("203.0.113.8", "America/New_York");
         guest.language = Some("de_DE.UTF-8".into());
-        let browser = BrowserEnvironmentProbe {
-            enabled: true,
-            expected: browser_state("America/New_York"),
-            installed: Some(browser_state("America/New_York")),
-            live: BrowserLive::NotRunning,
-            observed: None,
-            live_detail: None,
-            webrtc_leak: None,
-            error: None,
-        };
+        let browser = configured_browser();
         let report = browser_report(&guest, &browser);
         let item = check(&report, "browser");
         assert_eq!(item.status, NetworkCheckStatus::Fail);
@@ -480,14 +456,9 @@ mod tests {
     fn the_live_browser_is_not_part_of_the_gate_revision() {
         let guest = probe("203.0.113.8", "America/New_York");
         let asleep = BrowserEnvironmentProbe {
-            enabled: true,
-            expected: browser_state("America/New_York"),
-            installed: Some(browser_state("America/New_York")),
             live: BrowserLive::Idle,
-            observed: None,
             live_detail: Some("Chrome's pages are asleep".into()),
-            webrtc_leak: None,
-            error: None,
+            ..configured_browser()
         };
         let awake = BrowserEnvironmentProbe {
             live: BrowserLive::Observed,
@@ -512,33 +483,29 @@ mod tests {
 
     #[test]
     fn a_live_webrtc_leak_or_missing_policy_blocks_the_gate() {
+        use BrowserLive::{Idle, NotRunning, Observed};
+        use NetworkCheckStatus::{Fail, Pass, Unknown};
+
         let mut guest = probe("203.0.113.8", "America/New_York");
-        let mut chrome = BrowserEnvironmentProbe {
-            enabled: true,
-            expected: browser_state("America/New_York"),
-            installed: Some(browser_state("America/New_York")),
-            webrtc_leak: Some(true),
-            ..BrowserEnvironmentProbe::default()
-        };
-        guest.chrome_webrtc_protected = Some(true);
-        let failed = browser_report(&guest, &chrome);
-        assert!(!failed.can_open);
-        assert_eq!(
-            check(&failed, "webrtcLeak").status,
-            NetworkCheckStatus::Fail
-        );
-
-        chrome.webrtc_leak = Some(false);
-        guest.chrome_webrtc_protected = Some(false);
-        assert!(!browser_report(&guest, &chrome).can_open);
-
-        guest.chrome_webrtc_protected = Some(true);
-        assert!(browser_report(&guest, &chrome).can_open);
-
-        chrome.live = BrowserLive::Idle;
-        chrome.webrtc_leak = None;
-        assert!(!browser_report(&guest, &chrome).can_open);
-        chrome.live = BrowserLive::NotRunning;
-        assert!(browser_report(&guest, &chrome).can_open);
+        let configured = configured_browser();
+        for (live, policy, webrtc_leak, status) in [
+            (Observed, true, Some(true), Fail),
+            (Observed, false, Some(false), Fail),
+            (Observed, true, Some(false), Pass),
+            (Idle, true, None, Unknown),
+            (NotRunning, true, None, Pass),
+        ] {
+            guest.chrome_webrtc_protected = Some(policy);
+            let chrome = BrowserEnvironmentProbe {
+                live,
+                observed: (live == Observed).then(|| configured.expected.clone()),
+                webrtc_leak,
+                ..configured.clone()
+            };
+            let report = browser_report(&guest, &chrome);
+            let context = format!("{live:?}, policy={policy}, leak={webrtc_leak:?}");
+            assert_eq!(check(&report, "webrtcLeak").status, status, "{context}");
+            assert_eq!(report.can_open, status == Pass, "{context}");
+        }
     }
 }
