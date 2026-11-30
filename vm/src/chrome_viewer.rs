@@ -238,9 +238,12 @@ fn probe_once(host: &str, port: u16, path: &str, deadline: Instant) -> io::Resul
     };
     let mut socket = TcpStream::connect((host, port))?;
     socket.set_read_timeout(Some(remaining()))?;
+    let mut nonce = [0; 16];
+    crate::util::random_bytes(&mut nonce)?;
+    let key = STANDARD.encode(nonce);
     write!(
         socket,
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: Y2FiaW4tdmlld2VyLXByb2Jl\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
     )?;
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
@@ -252,7 +255,11 @@ fn probe_once(host: &str, port: u16, path: &str, deadline: Instant) -> io::Resul
         }
     }
     if !head.starts_with(b"HTTP/1.1 101") {
-        return Err(io::Error::other("the bridge refused the WebSocket"));
+        let status = head.split(|byte| *byte == b'\r').next().unwrap_or_default();
+        return Err(io::Error::other(format!(
+            "the bridge refused the WebSocket ({})",
+            String::from_utf8_lossy(status)
+        )));
     }
     let mut frame = [0u8; 2];
     socket.read_exact(&mut frame)?;

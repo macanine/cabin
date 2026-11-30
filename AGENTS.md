@@ -113,6 +113,11 @@ its existing README, such as [ip-detection/README.md](ip-detection/README.md).
   `StepContext::track_bytes`) and published only after the commit point. Machine paths that boot,
   stop or maintain the disk use `Machine::lock_reconciled`. Fault points (`inject_fault`,
   `CABIN_CHROME_FAULT` in debug builds) exist for tests only.
+- The guest Chrome controller uses Sway's idle notification to close Chrome and release
+  its processes after five idle minutes. Managed launches restore the previous session.
+  **Open Chrome** focuses that session without changing the active tab. Chrome uses X11 for
+  the profile's window emulation when its socket is present and falls back to Wayland when
+  Xwayland has not started. Display changes repair `~/.local` ownership first.
 - `BrowserEnvironmentPanel` edits region and identity and is the destination of browser
   fixes in Network Check. Apply region changes live with `sync_environment`. Apply identity
   changes in place and restart a running Chrome with `chrome_feature::apply_profile`. Record a live

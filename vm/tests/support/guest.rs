@@ -136,20 +136,6 @@ fn network(args: &[String]) -> io::Result<()> {
                 print!("{}", String::from_utf8_lossy(&buf[..n]));
             }
         }
-        Some("status") => {
-            let path = args.get(1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing status path"))?;
-            print!("{}", std::fs::read_to_string(path)?);
-        }
-        Some("pages") => {
-            let port = args.get(1).map(String::as_str).unwrap_or("9222");
-            let address = format!("127.0.0.1:{port}");
-            let mut stream = TcpStream::connect(address)?;
-            stream.write_all(b"GET /json/list HTTP/1.0\r\n\r\n")?;
-            let mut body = String::new();
-            io::Read::read_to_string(&mut stream, &mut body)?;
-            let count = body.matches("\"type\":\"page\"").count();
-            println!("{count}");
-        }
         _ => std::process::exit(2),
     }
     Ok(())

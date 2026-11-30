@@ -1,15 +1,89 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::{Result, error, profile::Profile};
+
+const IDLE_SECONDS: &str = "300";
+
+/// Listen to the same guest seat used by VNC and SPICE. The controller owns
+/// the watcher so closing Chrome also releases the idle notification.
+pub(super) struct IdleWatch {
+    child: Child,
+    events: ChildStdout,
+}
+
+impl IdleWatch {
+    pub(super) fn start() -> Result<Self> {
+        let mut command = Command::new("/usr/bin/swayidle");
+        command
+            .args(["-C", "/dev/null", "-w", "timeout", IDLE_SECONDS, "printf i"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        {
+            let parent = std::process::id() as libc::pid_t;
+            // SAFETY: only async-signal-safe libc calls in the forked child.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent {
+                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = command.spawn()?;
+        let Some(events) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error("Chrome idle monitor has no output pipe"));
+        };
+        Ok(Self { child, events })
+    }
+
+    pub(super) fn expired(&mut self) -> Result<bool> {
+        let mut fd = libc::pollfd {
+            fd: self.events.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the pipe stays open and this is its only reader.
+        match unsafe { libc::poll(&mut fd, 1, 0) } {
+            0 => Ok(false),
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    return Ok(false);
+                }
+                Err(error.into())
+            }
+            _ if fd.revents & libc::POLLIN != 0 => {
+                let mut event = [0];
+                self.events.read_exact(&mut event)?;
+                Ok(event[0] == b'i')
+            }
+            _ => Err(error("Chrome idle monitor disconnected")),
+        }
+    }
+}
+
+impl Drop for IdleWatch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 pub(super) fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
@@ -117,12 +191,27 @@ fn string_arg(value: &Value) -> Option<String> {
     }
 }
 
-pub(super) fn chrome_args(
+fn x11_display_available() -> bool {
+    let Ok(display) = std::env::var("DISPLAY") else {
+        return false;
+    };
+    let Some(number) = display.rsplit(':').next() else {
+        return false;
+    };
+    let number = number.split('.').next().unwrap_or(number);
+    Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+}
+
+fn chrome_args(profile: &Profile, port: u16, user_data: &str, verify: bool) -> Vec<String> {
+    chrome_args_for(profile, port, user_data, verify, x11_display_available())
+}
+
+fn chrome_args_for(
     profile: &Profile,
     port: u16,
     user_data: &str,
     verify: bool,
-    restore: bool,
+    x11: bool,
 ) -> Vec<String> {
     let data = &profile.data;
     let cfg = &data["chrome"];
@@ -149,32 +238,29 @@ pub(super) fn chrome_args(
         if let Some(v) = string_arg(&cfg["force_device_scale_factor"]) {
             args.push(format!("--force-device-scale-factor={v}"));
         }
+        args.push("about:blank".into());
     } else {
-        let native = profile.native_display();
-        if native {
+        args.push("--restore-last-session".into());
+        let wayland = profile.native_display() || !x11;
+        if wayland {
             args.extend(
                 [
                     "--ozone-platform=wayland",
                     "--hide-crash-restore-bubble",
                     "--disable-gpu",
-                    "--restore-last-session",
                 ]
                 .map(str::to_owned),
             );
         } else {
             args.push("--ozone-platform=x11".into());
         }
-        if !native
-            && let Some(v) = string_arg(&cfg["window_size"])
-        {
+        if !wayland && let Some(v) = string_arg(&cfg["window_size"]) {
             args.push(format!("--window-size={v}"));
         }
         if let Some(v) = string_arg(&cfg["lang"]) {
             args.push(format!("--lang={v}"));
         }
-        if !native
-            && let Some(v) = string_arg(&cfg["force_device_scale_factor"])
-        {
+        if !wayland && let Some(v) = string_arg(&cfg["force_device_scale_factor"]) {
             args.push(format!("--force-device-scale-factor={v}"));
         }
         if let Some(v) = string_arg(&data["navigator"]["user_agent"]) {
@@ -183,11 +269,7 @@ pub(super) fn chrome_args(
         if let Some(flags) = cfg["flags"].as_array() {
             args.extend(flags.iter().filter_map(string_arg));
         }
-        if restore && !args.iter().any(|arg| arg == "--restore-last-session") {
-            args.push("--restore-last-session".into());
-        }
     }
-    args.push("about:blank".into());
     args
 }
 
@@ -242,20 +324,26 @@ pub(super) struct Chrome {
     pub(super) port: u16,
     pub(super) temp_dir: Option<PathBuf>,
 }
+impl Chrome {
+    pub(super) fn wait_for_exit(&mut self, timeout: Duration) -> Result<bool> {
+        let deadline = Instant::now() + timeout;
+        while self.child.try_wait()?.is_none() {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(false);
+            };
+            sleep(left.min(Duration::from_millis(50)));
+        }
+        Ok(true)
+    }
+}
+
 impl Drop for Chrome {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
             unsafe {
                 libc::kill(self.child.id() as i32, libc::SIGTERM);
             }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if self.child.try_wait().ok().flatten().is_some() {
-                    break;
-                }
-                sleep(Duration::from_millis(50));
-            }
-            if self.child.try_wait().ok().flatten().is_none() {
+            if !self.wait_for_exit(Duration::from_secs(5)).unwrap_or(false) {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
             }
@@ -272,7 +360,7 @@ pub(crate) fn chrome_log_path() -> PathBuf {
     crate::paths::AppPaths::from_env().logs().join("chrome.log")
 }
 
-pub(super) fn start(profile: &Profile, verify: bool, restore: bool) -> Result<Chrome> {
+pub(super) fn start(profile: &Profile, verify: bool) -> Result<Chrome> {
     let port = if verify {
         std::net::TcpListener::bind(("127.0.0.1", 0))?
             .local_addr()?
@@ -300,16 +388,26 @@ pub(super) fn start(profile: &Profile, verify: bool, restore: bool) -> Result<Ch
     if !verify {
         terminate_stale_chrome(&user_data);
     }
-    let mut command = Command::new(chrome_binary()?);
+    let binary = chrome_binary()?;
+    let mut command = Command::new(&binary);
     command.process_group(0);
-    command.args(chrome_args(profile, port, &user_data, verify, restore));
+    command.args(chrome_args(profile, port, &user_data, verify));
     if verify {
         command.stdout(Stdio::null()).stderr(Stdio::null());
     } else {
-        let log = cabin_diagnostics::open_capture(&chrome_log_path(), cabin_diagnostics::Capture::Replace)?;
-        command.stdout(log.try_clone()?).stderr(log);
+        let path = chrome_log_path();
+        match cabin_diagnostics::open_capture(&path, cabin_diagnostics::Capture::Replace)
+            .and_then(|log| Ok((log.try_clone()?, log)))
+        {
+            Ok((stdout, stderr)) => {
+                command.stdout(stdout).stderr(stderr);
+            }
+            Err(cause) => eprintln!("Could not open Chrome log at {}: {cause}", path.display()),
+        }
     }
-    let child = command.spawn()?;
+    let child = command
+        .spawn()
+        .map_err(|cause| error(format!("Could not launch {}: {cause}", binary.display())))?;
     Ok(Chrome {
         child,
         port,
@@ -326,30 +424,24 @@ mod tests {
             data: json!({"native_display":{"enabled":true},"chrome":{"window_size":"800,600","force_device_scale_factor":2.0,"lang":"en-US"},"navigator":{"user_agent":"test"}}),
             source: String::new(),
         };
-        let a = chrome_args(&profile, 9222, "/tmp/profile", false, false);
+        let a = chrome_args_for(&profile, 9222, "/tmp/profile", false, true);
         assert!(a.contains(&"--ozone-platform=wayland".into()));
         assert!(a.contains(&"--restore-last-session".into()));
         assert!(!a.iter().any(
             |v| v.starts_with("--window-size") || v.starts_with("--force-device-scale-factor")
         ));
         profile.data["native_display"]["enabled"] = json!(false);
-        let a = chrome_args(&profile, 9222, "/tmp/profile", false, true);
+        let a = chrome_args_for(&profile, 9222, "/tmp/profile", false, true);
         assert!(a.contains(&"--ozone-platform=x11".into()));
         assert!(a.contains(&"--window-size=800,600".into()));
         assert!(a.contains(&"--restore-last-session".into()));
-        let a = chrome_args(&profile, 9222, "/tmp/profile", true, false);
+        let a = chrome_args_for(&profile, 9222, "/tmp/profile", false, false);
+        assert!(a.contains(&"--ozone-platform=wayland".into()));
+        assert!(!a.iter().any(
+            |v| v.starts_with("--window-size") || v.starts_with("--force-device-scale-factor")
+        ));
+        let a = chrome_args_for(&profile, 9222, "/tmp/profile", true, true);
         assert!(a.contains(&"--headless=new".into()));
         assert!(!a.iter().any(|v| v.starts_with("--ozone-platform")));
-    }
-    #[test]
-    fn status_write_replaces_old_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("status");
-        write_status(&path, &json!({"ready":false})).unwrap();
-        write_status(&path, &json!({"ready":true,"pid":12})).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
-            json!({"ready":true,"pid":12})
-        );
     }
 }

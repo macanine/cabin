@@ -297,12 +297,40 @@ native_ready
     run_native_script(runtime, &script, Duration::from_secs(20))
 }
 
-/// Run one guest display operation with a JSON request on stdin.
+/// Ensure the user's state directories exist and belong to them. Root-run
+/// provisioning can leave `~/.local` root-owned, which makes later display
+/// changes fail even though status reads work.
+pub fn ensure_user_directories(runtime: &Runtime) -> Result<()> {
+    let script = r#"set -eu
+uid=$(id -u); gid=$(id -g)
+for dir in "$HOME/.local" "$HOME/.local/share" "$HOME/.local/state" "$HOME/.local/bin"; do
+  if ! mkdir -p "$dir" 2>/dev/null || [ ! -w "$dir" ]; then
+    sudo -n install -d -o "$uid" -g "$gid" "$dir"
+    sudo -n chown "$uid:$gid" "$HOME/.local" "$dir"
+  fi
+done"#;
+    let (code, output) = runtime.ssh_capture(script, Duration::from_secs(10));
+    if code != 0 {
+        return message(format!(
+            "Could not prepare the machine's user directories: {}",
+            output.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Run a guest display operation using the provisioned helper as the SSH user.
 pub fn native_display(runtime: &Runtime, request: &Value, timeout: Duration) -> Result<Value> {
+    if request.get("action").and_then(Value::as_str) != Some("status") {
+        ensure_user_directories(runtime)?;
+    }
     let mut argv = runtime.ssh_argv(false)?;
-    argv.push(format!("\"$HOME/{REMOTE_BIN}\" native-display"));
     let payload = serde_json::to_string(request)?;
-    let response = capture(&argv, timeout, Some(&payload));
+    argv.push(format!(
+        "{HELPER_BIN} native-display {}",
+        crate::util::shell_quote(&payload)
+    ));
+    let response = capture(&argv, timeout, None);
     if response.code == 124 {
         return message("The guest display command timed out.");
     }

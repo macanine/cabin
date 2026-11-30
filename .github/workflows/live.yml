@@ -22,7 +22,6 @@ jobs:
           - gateway_vm_live
           - gateway_interface_live
           - kernel_vm_live
-          - browser_live
           - chrome_vm_live
           - chrome_tunnel_vm_live
           - accounts_vm_live

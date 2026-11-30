@@ -2,8 +2,7 @@
 //! Set CABIN_TEST_IMAGE and CABIN_TEST_ENGINE_HOME.
 #![cfg(target_os = "macos")]
 mod support;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -105,40 +104,11 @@ fn websocket_bridges_to_guest_loopback_over_ssh() {
     assert_eq!(code, 0, "{out}");
     let (code, out) = runtime.ssh_capture("for i in $(seq 1 20); do \"$HOME/.local/bin/guest-test-helper\" network connect 127.0.0.1:5900 >/dev/null && exit 0; sleep 1; done; cat /tmp/fake-vnc.log; exit 1", Duration::from_secs(30));
     assert_eq!(code, 0, "{out}");
-    let mut ssh = runtime.ssh_argv(false).unwrap();
-    let target = ssh.pop().unwrap();
-    ssh.extend(["-T".into(), "-W".into(), "127.0.0.1:5900".into(), target]);
-    let direct = Command::new(&ssh[0]).args(&ssh[1..]).output().unwrap();
-    assert!(
-        direct.stdout.starts_with(b"RFB 003."),
-        "direct SSH: status={} stdout={:?} stderr={}",
-        direct.status,
-        direct.stdout,
-        String::from_utf8_lossy(&direct.stderr)
-    );
     let viewer = vm_core::chrome_viewer::start(&cfg).unwrap();
-    let url = url::Url::parse(&viewer).unwrap();
-    let mut stream = TcpStream::connect(("127.0.0.1", url.port().unwrap())).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
-    write!(stream,"GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\nSec-WebSocket-Version: 13\r\n\r\n",url.path(),url.port().unwrap()).unwrap();
-    let mut header = Vec::new();
-    while !header.ends_with(b"\r\n\r\n") {
-        let mut b = [0];
-        stream.read_exact(&mut b).unwrap();
-        header.push(b[0]);
-    }
-    let mut frame = [0; 2];
-    if let Err(error) = stream.read_exact(&mut frame) {
-        panic!(
-            "no VNC response: {error}; {}",
-            std::fs::read_to_string(cfg.instance_logs_dir().join("chrome-viewer.log"))
-                .unwrap_or_default()
-        );
-    }
-    let mut payload = vec![0; (frame[1] & 127) as usize];
-    stream.read_exact(&mut payload).unwrap();
-    assert!(payload.starts_with(b"RFB 003."), "{payload:?}");
+    vm_core::chrome_viewer::probe(&cfg, &viewer, Duration::from_secs(15)).unwrap_or_else(|error| {
+        let log = std::fs::read_to_string(cfg.instance_logs_dir().join("chrome-viewer.log"))
+            .unwrap_or_default();
+        panic!("{error}\n{log}");
+    });
     vm_core::chrome_viewer::stop(&cfg).unwrap();
 }

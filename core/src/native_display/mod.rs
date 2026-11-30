@@ -43,8 +43,8 @@ enum Request {
     },
 }
 
-/// Read one JSON request from stdin and write one response to stdout. This
-/// runs directly as the SSH user regardless of the daemon service's state.
+/// Read one JSON display request and write one response to stdout. This runs
+/// directly as the SSH user regardless of the daemon service's state.
 pub fn run(paths: &AppPaths, input: impl Read, mut output: impl Write) -> Result<()> {
     let request = serde_json::from_reader(input)?;
     let files = Files {
@@ -136,14 +136,17 @@ impl Files {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&self.state)?;
+            .create(&self.state)
+            .map_err(|error| Error::path("create", &self.state, error))?;
+        let path = self.state.join("lock");
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(self.state.join("lock"))?;
+            .open(&path)
+            .map_err(|error| Error::path("open", &path, error))?;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
             let error = std::io::Error::last_os_error();
             return Err(if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -224,7 +227,9 @@ impl Files {
         if matches!(request, Request::Restore) && saved.is_none() {
             return self.status(session.as_ref());
         }
-        let current = fs::read(self.browser.join("config.json"))?;
+        let config_path = self.browser.join("config.json");
+        let current =
+            fs::read(&config_path).map_err(|error| Error::path("read", &config_path, error))?;
         let config = profile(&current, false)?;
         let before_chrome = session.chrome();
         let mut transaction = Transaction::new(self.clone(), session.clone());
@@ -242,7 +247,8 @@ impl Files {
                         "Start Chrome before changing the display.".into(),
                     ));
                 }
-                let sway = fs::read_to_string(&self.sway)?;
+                let sway = fs::read_to_string(&self.sway)
+                    .map_err(|error| Error::path("read", &self.sway, error))?;
                 let before = session.output()?;
                 let target = Output {
                     width,
@@ -274,7 +280,8 @@ impl Files {
                 let saved = saved
                     .as_ref()
                     .ok_or_else(|| Error::Internal("Restore state was not loaded".into()))?;
-                let sway = fs::read_to_string(&self.sway)?;
+                let sway = fs::read_to_string(&self.sway)
+                    .map_err(|error| Error::path("read", &self.sway, error))?;
                 saved.check(&current, &config, &sway)?;
                 let before = session.output()?;
                 transaction.stage(FileKind::Sway, Some(sway_config(&sway, None)?))?;
@@ -293,7 +300,8 @@ impl Files {
                 }
                 let next = json_bytes(&next)?;
                 let next_state = if let Some(saved) = &saved {
-                    let sway = fs::read_to_string(&self.sway)?;
+                    let sway = fs::read_to_string(&self.sway)
+                        .map_err(|error| Error::path("read", &self.sway, error))?;
                     saved.check(&current, &config, &sway)?;
                     Some(saved.sync(&current, &next, &sway, &environment)?)
                 } else {
@@ -386,7 +394,9 @@ impl Files {
                 wayland
             } else {
                 native(&profile(
-                    &fs::read(self.browser.join("config.json"))?,
+                    &fs::read(self.browser.join("config.json")).map_err(|error| {
+                        Error::path("read", &self.browser.join("config.json"), error)
+                    })?,
                     false,
                 )?)
             };

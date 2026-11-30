@@ -295,7 +295,9 @@ impl Session for GuestSession {
     fn restart_chrome(&self, wayland: bool) -> Result<()> {
         let wrapper = self.home.join(".config/sway/start-chrome.sh");
         if !Path::new(BROWSER_HELPER).is_file() {
-            return Err(Error::Unavailable("The browser controller is not installed.".into()));
+            return Err(Error::Unavailable(
+                "The browser controller is not installed.".into(),
+            ));
         }
         migrate_chrome_wrapper(&wrapper)?;
         let wrapper_name = wrapper.to_string_lossy();
@@ -313,7 +315,6 @@ impl Session for GuestSession {
             .filter(|p| p.controller())
             .map(|p| p.pid)
             .collect();
-        stop_processes(&controllers)?;
         if let Some(pid) = self.chrome().pid.or(old_pid).filter(|pid| alive(*pid)) {
             let close = CommandSpec::new([BROWSER_HELPER, "browser", "close"])
                 .timeout(Duration::from_secs(5));
@@ -321,17 +322,14 @@ impl Session for GuestSession {
                 stop_processes(&[pid])?;
             }
         }
+        stop_processes(&controllers)?;
         fsx::restore(&self.runtime.join("vmctl-fp-status.json"), None)?;
         let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
         self.spawn(
             &wrapper,
             &[],
             "chrome-recovery.log",
-            &[
-                ("CABIN_CHROME_RESTORE", "1"),
-                ("XDG_SESSION_TYPE", "wayland"),
-                ("DISPLAY", &display),
-            ],
+            &[("XDG_SESSION_TYPE", "wayland"), ("DISPLAY", &display)],
         )?;
         let deadline = Instant::now() + Duration::from_secs(80);
         let mut stable = None;
@@ -585,8 +583,14 @@ fn migrate_chrome_wrapper(wrapper: &Path) -> Result<()> {
     if old == CHROME_WRAPPER {
         return Ok(());
     }
-    if !old.is_empty() && old != LOOPING_NATIVE_WRAPPER && old != OLD_CHROME_WRAPPER && old != OLDEST_CHROME_WRAPPER {
-        return Err(Error::Conflict("An unrecognized Chrome wrapper must not be replaced.".into()));
+    if !old.is_empty()
+        && old != LOOPING_NATIVE_WRAPPER
+        && old != OLD_CHROME_WRAPPER
+        && old != OLDEST_CHROME_WRAPPER
+    {
+        return Err(Error::Conflict(
+            "An unrecognized Chrome wrapper must not be replaced.".into(),
+        ));
     }
     let temp = wrapper.with_extension("sh.native");
     fsx::atomic_write(&temp, CHROME_WRAPPER.as_bytes(), Some(0o755))?;
@@ -688,7 +692,11 @@ fn stop_processes(pids: &[u32]) -> Result<()> {
 
 fn tail_chrome_log() -> String {
     let tail = cabin_diagnostics::tail(&crate::browser::chrome_log_path(), 3000, 0);
-    if tail.is_empty() { tail } else { format!("\n{tail}") }
+    if tail.is_empty() {
+        tail
+    } else {
+        format!("\n{tail}")
+    }
 }
 
 #[cfg(test)]

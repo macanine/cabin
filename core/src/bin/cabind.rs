@@ -4,7 +4,7 @@
 //! - `cabind connect`          bridge stdin/stdout to the service (used over SSH)
 //! - `cabind install-service`  install/refresh the systemd user unit and start it
 //! - `cabind sync <scan|pack|apply|watch> <root>`  the guest's half of project sync
-//! - `cabind native-display`   handle a single display request from stdin
+//! - `cabind native-display`   handle a single display request as an argument or on stdin
 //! - `cabind browser ...`      run or inspect the managed Chrome controller
 //! - `cabind device-probe`     collect guest device evidence as JSON
 //! - `cabind dns-serve`        serve DNS through the managed HTTP proxy
@@ -279,11 +279,19 @@ fn main() -> ExitCode {
             }
         }
         Some("native-display") => {
-            match agent_core::native_display::run(
-                &paths,
-                std::io::stdin().lock(),
-                std::io::stdout().lock(),
-            ) {
+            let result = match args.get(1) {
+                Some(payload) => agent_core::native_display::run(
+                    &paths,
+                    payload.as_bytes(),
+                    std::io::stdout().lock(),
+                ),
+                None => agent_core::native_display::run(
+                    &paths,
+                    std::io::stdin().lock(),
+                    std::io::stdout().lock(),
+                ),
+            };
+            match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("{error}");
@@ -336,7 +344,7 @@ fn main() -> ExitCode {
         },
         _ => {
             eprintln!(
-                "usage: cabind serve | connect | install-service | native-display | sync <scan|pack|apply|watch> <root> | browser <command> | device-probe | dns-serve | guest-desktop <command> | guest-system <command> | --version"
+                "usage: cabind serve | connect | install-service | native-display [request] | sync <scan|pack|apply|watch> <root> | browser <command> | device-probe | dns-serve | guest-desktop <command> | guest-system <command> | --version"
             );
             ExitCode::from(2)
         }

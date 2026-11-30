@@ -9,7 +9,6 @@ mod process;
 pub(crate) use process::chrome_log_path;
 mod profile;
 
-use std::fs;
 use std::path::PathBuf;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -18,7 +17,7 @@ use serde_json::{Value, json};
 use thiserror::Error as ThisError;
 
 use self::cdp::{Cdp, http_json, ws_url};
-use self::process::{Chrome, Status, lock, start, status, status_path};
+use self::process::{Chrome, IdleWatch, Status, lock, start, status};
 use self::profile::Profile;
 
 #[derive(Debug, ThisError)]
@@ -138,102 +137,134 @@ fn load(options: &Options) -> Result<Profile> {
 fn run(options: &Options) -> Result<i32> {
     let Some(_lock) = lock()? else { return Ok(75) };
     let profile = load(options)?;
-    let restore = std::env::var("CABIN_CHROME_RESTORE") == Ok("1".into());
-    let chrome = start(&profile, false, restore)?;
-    let mut supervisor = Browser::new(profile, chrome)?;
-    let mut status = Status::new(&supervisor.profile.data);
-    status.update(json!({"ready": false, "stage": "starting", "pid": supervisor.chrome.child.id(), "port": supervisor.chrome.port}));
-    let result = supervisor.serve(&mut status);
+    let mut status = Status::new(&profile.data);
+    status.update(json!({"stage": "starting"}));
+    let result = (|| {
+        let chrome = start(&profile, false)?;
+        status.update(json!({"pid": chrome.child.id(), "port": chrome.port}));
+        Browser::new(profile, chrome)?.serve(&mut status)
+    })();
     status.update(json!({"ready": false, "stage": "stopped", "error": result.as_ref().err().map(ToString::to_string)}));
-    result?;
-    Ok(0)
+    result.map(|()| 0)
 }
 
 struct Browser {
     profile: Profile,
     chrome: Chrome,
     cdp: Cdp,
-    sessions: Vec<String>,
 }
 
 impl Browser {
-    fn new(profile: Profile, chrome: Chrome) -> Result<Self> {
+    fn new(profile: Profile, mut chrome: Chrome) -> Result<Self> {
         let deadline = Instant::now() + Duration::from_secs(30);
-        let mut address = None;
-        while Instant::now() < deadline {
-            if let Ok(info) = http_json(chrome.port, "/json/version") {
-                address = ws_url(&info).ok().map(str::to_owned);
-                if address.is_some() {
-                    break;
-                }
+        let cdp = loop {
+            if let Some(exit) = chrome.child.try_wait()? {
+                return Err(error(format!("Chrome exited during startup ({exit})")));
             }
-            sleep(Duration::from_millis(100));
-        }
-        let address =
-            address.ok_or_else(|| error("Chrome did not expose its DevTools endpoint"))?;
-        let cdp = Cdp::connect(&address, CDP_TIMEOUT)?;
+            match connect_browser(chrome.port, Duration::from_secs(2)) {
+                Ok(cdp) => break cdp,
+                Err(cause) if Instant::now() >= deadline => return Err(cause),
+                Err(_) => sleep(Duration::from_millis(100)),
+            }
+        };
         Ok(Self {
             profile,
             chrome,
             cdp,
-            sessions: Vec::new(),
         })
     }
 
     fn serve(&mut self, status: &mut Status) -> Result<()> {
         self.cdp.call(
-            "Target.setDiscoverTargets",
-            json!({"discover": true}),
-            None,
-            CDP_TIMEOUT,
-        )?;
-        self.cdp.call(
             "Target.setAutoAttach",
-            json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
+            json!({
+                "autoAttach": true,
+                "waitForDebuggerOnStart": false,
+                "flatten": true,
+                "filter": [{"type": "tab"}, {"exclude": true}],
+            }),
             None,
             CDP_TIMEOUT,
         )?;
-        status.update(json!({"ready": true, "stage": "ready", "profile_fingerprint": self.profile.data.get("fingerprint")}));
+        let mut idle: Option<IdleWatch> = None;
+        let mut ready = false;
         while self.chrome.child.try_wait()?.is_none() {
-            if let Some(event) = self.cdp.event(EVENT_TIMEOUT)? {
-                self.event(event)?;
+            if let Some(watch) = &mut idle {
+                match watch.expired() {
+                    Ok(true) => {
+                        status.update(json!({"ready": false, "stage": "idleShutdown"}));
+                        self.cdp.send("Browser.close", json!({}), None)?;
+                        if self.chrome.wait_for_exit(Duration::from_secs(12))? {
+                            return Ok(());
+                        }
+                        return Err(error(
+                            "Chrome did not finish shutting down after going idle",
+                        ));
+                    }
+                    Ok(false) => {}
+                    Err(cause) => {
+                        eprintln!("{cause}");
+                        idle = None;
+                    }
+                }
+            }
+            match self.cdp.event(EVENT_TIMEOUT) {
+                Ok(Some(event)) => {
+                    if self.attach(event)? && !ready {
+                        match IdleWatch::start() {
+                            Ok(watch) => idle = Some(watch),
+                            Err(cause) => {
+                                eprintln!("Could not start the Chrome idle monitor: {cause}");
+                            }
+                        }
+                        status.update(json!({"ready": true, "stage": "ready"}));
+                        ready = true;
+                    }
+                }
+                Ok(None) => {}
+                Err(cause) => {
+                    // A clean browser exit can close the socket before the process exits.
+                    if self.chrome.wait_for_exit(Duration::from_secs(1))? {
+                        return Ok(());
+                    }
+                    return Err(cause);
+                }
             }
         }
         Ok(())
     }
 
-    fn event(&mut self, event: Value) -> Result<()> {
+    fn attach(&mut self, event: Value) -> Result<bool> {
         if event.get("method").and_then(Value::as_str) != Some("Target.attachedToTarget") {
-            return Ok(());
+            return Ok(false);
         }
         let Some(session) = event.pointer("/params/sessionId").and_then(Value::as_str) else {
-            return Ok(());
+            return Ok(false);
         };
         let kind = event
             .pointer("/params/targetInfo/type")
             .and_then(Value::as_str);
-        if kind != Some("page") || self.sessions.iter().any(|known| known == session) {
-            let _ = self.cdp.call(
-                "Runtime.runIfWaitingForDebugger",
-                json!({}),
-                Some(session),
-                CDP_TIMEOUT,
-            );
-            return Ok(());
+        match kind {
+            Some("tab") => {
+                // Chrome can replace the renderer during a navigation. Keep
+                // attaching to the current page through its stable tab target.
+                self.cdp.send(
+                    "Target.setAutoAttach",
+                    json!({
+                        "autoAttach": true,
+                        "waitForDebuggerOnStart": false,
+                        "flatten": true,
+                        "filter": [{"type": "page"}, {"exclude": true}],
+                    }),
+                    Some(session),
+                )?;
+            }
+            Some("page") => configure(&mut self.cdp, &self.profile, Some(session), None)?,
+            _ => {}
         }
-        let session = session.to_owned();
-        let configured = configure(&mut self.cdp, &self.profile, Some(&session), None);
-        // A tab may close or navigate while being configured. Its next attach
-        // configures it again, and it must never stall other tabs.
-        let _ = configured;
-        let _ = self.cdp.call(
-            "Runtime.runIfWaitingForDebugger",
-            json!({}),
-            Some(&session),
-            CDP_TIMEOUT,
-        );
-        self.sessions.push(session);
-        Ok(())
+        self.cdp
+            .send("Runtime.runIfWaitingForDebugger", json!({}), Some(session))?;
+        Ok(kind == Some("page"))
     }
 }
 
@@ -266,14 +297,22 @@ fn configure(
         .get("platform")
         .and_then(Value::as_str)
         .unwrap_or("");
-    cdp.call("Page.enable", json!({}), session, CDP_TIMEOUT)?;
-    cdp.call(
+    // A paused navigation can defer renderer replies until it resumes. Send
+    // all overrides in order before resuming it. The headless verifier can
+    // wait for each reply because its page is already running.
+    let mut command = |method, params| {
+        if let Some(session) = session {
+            cdp.send(method, params, Some(session)).map(|_| ())
+        } else {
+            cdp.call(method, params, None, CDP_TIMEOUT).map(|_| ())
+        }
+    };
+    command("Page.enable", json!({}))?;
+    command(
         "Page.addScriptToEvaluateOnNewDocument",
         json!({"source": profile.source, "runImmediately": true}),
-        session,
-        CDP_TIMEOUT,
     )?;
-    cdp.call(
+    command(
         "Emulation.setUserAgentOverride",
         json!({
             "userAgent": user_agent,
@@ -281,19 +320,15 @@ fn configure(
             "platform": platform,
             "userAgentMetadata": profile::metadata(data),
         }),
-        session,
-        CDP_TIMEOUT,
     )?;
     if let Some(timezone) = data
         .get("timezone")
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
     {
-        cdp.call(
+        command(
             "Emulation.setTimezoneOverride",
             json!({"timezoneId": timezone}),
-            session,
-            CDP_TIMEOUT,
         )?;
     }
     if let Some(locale) = data
@@ -301,23 +336,16 @@ fn configure(
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
     {
-        cdp.call(
-            "Emulation.setLocaleOverride",
-            json!({"locale": locale}),
-            session,
-            CDP_TIMEOUT,
-        )?;
+        command("Emulation.setLocaleOverride", json!({"locale": locale}))?;
     }
     if let Some(points) = navigator
         .get("max_touch_points")
         .and_then(Value::as_u64)
         .filter(|v| *v > 0)
     {
-        cdp.call(
+        command(
             "Emulation.setTouchEmulationEnabled",
             json!({"enabled": true, "maxTouchPoints": points}),
-            session,
-            CDP_TIMEOUT,
         )?;
     }
     let screen = data.get("screen").cloned().unwrap_or_else(|| json!({}));
@@ -329,7 +357,7 @@ fn configure(
             |key: &str, default: f64| screen.get(key).and_then(Value::as_f64).unwrap_or(default);
         let width = number("width", 1600.0);
         let height = number("height", 900.0);
-        cdp.call(
+        command(
             "Emulation.setDeviceMetricsOverride",
             json!({
                 "width": width,
@@ -339,8 +367,6 @@ fn configure(
                 "screenWidth": width,
                 "screenHeight": height,
             }),
-            session,
-            CDP_TIMEOUT,
         )?;
     }
     if let Some(url) = navigate {
@@ -353,7 +379,7 @@ fn configure(
 
 fn verify(options: &Options) -> std::result::Result<i32, Box<dyn std::error::Error + Send + Sync>> {
     let profile = load(options)?;
-    let mut chrome = start(&profile, true, false)?;
+    let mut chrome = start(&profile, true)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let page = loop {
         if chrome.child.try_wait()?.is_some() {
@@ -381,11 +407,15 @@ fn verify(options: &Options) -> std::result::Result<i32, Box<dyn std::error::Err
         None,
         Some("data:text/html,<body>vmctl-fp-verify</body>"),
     )?;
-    sleep(Duration::from_secs(1));
-    let result = cdp.call(
-        "Runtime.evaluate",
-        json!({
-            "expression": r#"JSON.stringify({
+    let deadline = Instant::now() + CDP_TIMEOUT;
+    let observed = loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| error("Chrome did not load the browser verification page"))?;
+        let result = cdp.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": r#"document.body?.textContent === 'vmctl-fp-verify' ? JSON.stringify({
               hc: navigator.hardwareConcurrency,
               dm: navigator.deviceMemory,
               platform: navigator.platform,
@@ -395,17 +425,19 @@ fn verify(options: &Options) -> std::result::Result<i32, Box<dyn std::error::Err
               screen: [screen.width, screen.height, screen.colorDepth],
               webgl: (() => { try { const c = document.createElement('canvas').getContext('webgl'); if (!c) return null; const d = c.getExtension('WEBGL_debug_renderer_info'); return d ? { vendor: c.getParameter(d.UNMASKED_VENDOR_WEBGL), renderer: c.getParameter(d.UNMASKED_RENDERER_WEBGL) } : null; } catch (e) { return null; } })(),
               canvas: (() => { try { const c = document.createElement('canvas'); c.width = 32; c.height = 16; const x = c.getContext('2d'); x.fillText('vmctl', 1, 10); return c.toDataURL().slice(0, 96); } catch (e) { return null; } })()
-            })"#,
-            "returnByValue": true,
-        }),
-        None,
-        CDP_TIMEOUT,
-    )?;
-    let text = result
-        .pointer("/result/value")
-        .and_then(Value::as_str)
-        .unwrap_or("{}");
-    let observed: Value = serde_json::from_str(text).unwrap_or_else(|_| json!({}));
+            }) : null"#,
+                "returnByValue": true,
+            }),
+            None,
+            remaining.min(Duration::from_secs(2)),
+        );
+        if let Ok(result) = result
+            && let Some(text) = result.pointer("/result/value").and_then(Value::as_str)
+        {
+            break serde_json::from_str::<Value>(text)?;
+        }
+        sleep(Duration::from_millis(100));
+    };
     let navigator = profile
         .data
         .get("navigator")
@@ -617,87 +649,30 @@ fn observe_live(port: u16) -> (&'static str, Option<Value>, Option<String>) {
     ("observed", Some(first), None)
 }
 
-fn navigate(_options: &Options, url: &str) -> Result<()> {
-    let port = Profile::load(
-        &profile::default_config(),
-        &profile::default_inject(),
-        false,
-    )?
-    .port()?;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let page = loop {
-        let pages = http_json(port, "/json/list")?;
-        if let Some(page) = pages.as_array().and_then(|pages| {
-            pages
-                .iter()
-                .find(|page| page.get("type").and_then(Value::as_str) == Some("page"))
-        }) {
-            break page.clone();
-        }
-        if Instant::now() >= deadline {
-            return Err(error("Chrome page target is unavailable"));
-        }
-        sleep(Duration::from_millis(250));
-    };
-    let target = page
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| error("Chrome page target has no id"))?
-        .to_owned();
-    let initial_url = page
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let address = ws_url(&page)?;
-    let mut cdp = Cdp::connect(address, CDP_TIMEOUT)?;
-    // Chrome can commit a successful navigation without delivering the
-    // matching CDP response. Fall back to the live target list.
-    let mut last = "Page.navigate did not return".to_string();
-    for attempt in 0..6 {
-        let send_error = cdp
-            .send("Page.navigate", json!({"url": url}), None)
-            .err()
-            .map(|error| error.to_string());
-        let waited = Instant::now();
-        while waited.elapsed() < Duration::from_secs(3) {
-            let pages = http_json(port, "/json/list").unwrap_or_else(|_| json!([]));
-            let current = pages.as_array().and_then(|pages| {
-                pages
-                    .iter()
-                    .find(|page| page.get("id").and_then(Value::as_str) == Some(target.as_str()))
-            });
-            if let Some(current) = current {
-                let current_url = current.get("url").and_then(Value::as_str).unwrap_or("");
-                if current_url == url
-                    || (current_url != initial_url && !current_url.starts_with("chrome-error://"))
-                {
-                    return Ok(());
-                }
-            }
-            sleep(Duration::from_millis(100));
-        }
-        last = send_error.unwrap_or_else(|| "Page.navigate timed out".to_string());
-        if attempt < 5 {
-            sleep(Duration::from_millis((200u64 << attempt).min(1000)));
-        }
-    }
-    Err(error(format!("Page.navigate: {last}")))
+fn connect_browser(port: u16, timeout: Duration) -> Result<Cdp> {
+    let info = http_json(port, "/json/version")?;
+    Cdp::connect(ws_url(&info)?, timeout)
 }
 
-fn paste(_options: &Options, encoded: &str) -> Result<()> {
+fn navigate(options: &Options, url: &str) -> Result<()> {
+    let port = load(options)?.port()?;
+    connect_browser(port, CDP_TIMEOUT)?.call(
+        "Target.createTarget",
+        json!({"url": url}),
+        None,
+        CDP_TIMEOUT,
+    )?;
+    Ok(())
+}
+
+fn paste(options: &Options, encoded: &str) -> Result<()> {
     use base64::Engine;
     let text = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|e| error(format!("Invalid paste text: {e}")))?;
     let text =
         String::from_utf8(text).map_err(|e| error(format!("Paste text is not UTF-8: {e}")))?;
-    let port = Profile::load(
-        &profile::default_config(),
-        &profile::default_inject(),
-        false,
-    )?
-    .port()?;
+    let port = load(options)?.port()?;
     let mut last = "Chrome paste target is unavailable".to_string();
     for attempt in 0..5 {
         match paste_once(port, &text) {
@@ -781,13 +756,11 @@ fn paste_once(port: u16, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn close(_options: &Options) -> std::result::Result<i32, Box<dyn std::error::Error + Send + Sync>> {
-    let path = status_path();
-    let status = status();
-    if let Some(pid) = status.get("pid").and_then(Value::as_u64) {
-        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-    }
-    let _ = fs::remove_file(path);
-    println!("{}", serde_json::to_string(&json!({"closed": true}))?);
+fn close(options: &Options) -> std::result::Result<i32, Box<dyn std::error::Error + Send + Sync>> {
+    let timeout = Duration::from_secs(2);
+    let mut cdp = connect_browser(load(options)?.port()?, timeout)?;
+    let command = cdp.send("Browser.close", json!({}), None)?;
+    // Chrome may close CDP before replying. The caller verifies process exit.
+    let _ = cdp.response(command, timeout);
     Ok(0)
 }

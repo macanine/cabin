@@ -357,9 +357,8 @@ fn modified_ms(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-fn identity(platform: &dyn Platform, cfg: &Config, path: &Path) -> Result<DiskIdentity> {
+fn identity(info: ImageInfo, path: &Path) -> Result<DiskIdentity> {
     let meta = fs::metadata(path)?;
-    let info = platform.image_info(cfg, path)?;
     if !info.standalone {
         return message(format!(
             "{} is not a standalone qcow2 image",
@@ -457,7 +456,17 @@ pub fn run(
     reconcile(platform, old)?;
     preflight(platform, old)?;
     let was_running = platform.alive(old);
-    let mut journal = prepare(old, kind, was_running)?;
+    // QEMU holds the running disk's write lock and can still change its EFI variables.
+    platform.stop(old)?;
+    let disk = old.disk_path();
+    let info = platform.image_info(old, &disk)?;
+    if info.snapshots > 0 {
+        return message(
+            "The machine disk still has legacy snapshots; stop the machine normally first",
+        );
+    }
+    let baseline = identity(info, &disk)?;
+    let mut journal = prepare(old, kind, was_running, baseline)?;
     platform.log(&format!(
         "Chrome {} transaction {} prepared",
         match kind {
@@ -496,10 +505,6 @@ fn preflight(platform: &dyn Platform, cfg: &Config) -> Result<()> {
     if !cfg.efi_vars_path().is_file() {
         return message("The machine's EFI variables are missing; repair the machine first");
     }
-    let info = platform.image_info(cfg, &cfg.disk_path())?;
-    if !info.standalone {
-        return message("Chrome setup requires Cabin's standalone qcow2 disk");
-    }
     let needed = STAGE_HEADROOM.saturating_add(crate::readiness::IMAGE_HEADROOM_GB * GIB);
     let free = platform.free_bytes(&cfg.instance_dir());
     if free < needed {
@@ -512,7 +517,7 @@ fn preflight(platform: &dyn Platform, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-fn prepare(cfg: &Config, kind: Kind, was_running: bool) -> Result<Journal> {
+fn prepare(cfg: &Config, kind: Kind, was_running: bool, baseline: DiskIdentity) -> Result<Journal> {
     let root = dir(cfg);
     crate::util::remove_path(&root)?;
     crate::util::ensure_dir(&root.join("baseline"))?;
@@ -543,7 +548,7 @@ fn prepare(cfg: &Config, kind: Kind, was_running: bool) -> Result<Journal> {
         machine: cfg.name.clone(),
         machine_created_at: machine_created_at(cfg),
         was_running,
-        baseline: None,
+        baseline: Some(baseline),
         baseline_efi: Some(sha256_bytes(&efi)),
         candidate_efi: None,
         records,
@@ -563,17 +568,7 @@ fn transact(
     journal: &mut Journal,
 ) -> Result<()> {
     let root = dir(old);
-    // A stable baseline needs a stopped machine: QEMU caches writes.
-    platform.stop(old)?;
     let disk = old.disk_path();
-    let info = platform.image_info(old, &disk)?;
-    if info.snapshots > 0 {
-        return message(
-            "The machine disk still has legacy snapshots; stop the machine normally first",
-        );
-    }
-    journal.baseline = Some(identity(platform, old, &disk)?);
-    save(old, journal)?;
     set_writable(&disk, false)?;
     remove_file(&root.join(CANDIDATE))?;
     platform.create_overlay(old, &root, "../disk.qcow2", CANDIDATE)?;
@@ -711,7 +706,7 @@ fn roll_back(platform: &mut dyn Platform, cfg: &Config, journal: &mut Journal) -
         let disk = cfg.disk_path();
         set_writable(&disk, true)?;
         if let Some(baseline) = journal.baseline {
-            let now = identity(platform, cfg, &disk)?;
+            let now = identity(platform.image_info(cfg, &disk)?, &disk)?;
             if now.len != baseline.len || now.virtual_size != baseline.virtual_size {
                 return message(
                     "The machine disk changed during the Chrome transaction; it was kept as it is",
@@ -765,7 +760,7 @@ fn roll_forward(platform: &mut dyn Platform, cfg: &Config, journal: &mut Journal
         }
         platform.log("Merging the verified Chrome changes into the machine disk");
         platform.merge(cfg, &root, CANDIDATE)?;
-        let now = identity(platform, cfg, &disk)?;
+        let now = identity(platform.image_info(cfg, &disk)?, &disk)?;
         if journal
             .baseline
             .is_some_and(|baseline| baseline.virtual_size != now.virtual_size)

@@ -1520,6 +1520,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    #[cfg(unix)]
     #[test]
     fn destroy_refuses_a_symlinked_data_directory() {
         let base = std::env::temp_dir().join(format!("vm-destroy-link-{}", std::process::id()));

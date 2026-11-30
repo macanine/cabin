@@ -108,6 +108,7 @@ fn boot(cfg: &Config, ctx: &StepContext) -> Result<()> {
 
 fn prepare_running(cfg: &Config, agentd_binary: &Path) -> Result<()> {
     let runtime = Runtime::new(cfg);
+    crate::agentd::ensure_user_directories(&runtime)?;
     crate::agentd::ensure_helper(&runtime, agentd_binary)?;
     crate::guest_dns::ensure(cfg, &runtime)?;
     crate::workspace::mount_mappings(cfg, &runtime)

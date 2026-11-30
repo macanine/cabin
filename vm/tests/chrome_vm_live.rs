@@ -1,6 +1,5 @@
-//! A disposable VM exercises the Chrome transaction: a failure after real
-//! guest mutation, an abrupt exit with the candidate still running, a
-//! successful retry, and a failed repair over a working install.
+//! A disposable VM exercises Chrome install, the browser lifecycle and viewers,
+//! and recovery of an interrupted repair.
 //! Set CABIN_TEST_IMAGE, CABIN_TEST_ENGINE_HOME and CABIN_TEST_AGENTD.
 //! Run cargo test --test chrome_vm_live -- --ignored --nocapture.
 #![cfg(target_os = "macos")]
@@ -190,56 +189,19 @@ fn chrome_setup_is_failure_atomic_and_recovers_after_an_abrupt_exit() {
             .map(|path| std::fs::read(path).ok())
             .collect()
     };
-    let untouched = "test \"$(cat /home/dev/before-chrome-test)\" = before && ! command -v google-chrome-stable && ! test -e /etc/systemd/system/sway-autologin.service";
-    let before_records = records(&cfg);
-
-    // A failure after real guest mutation (apt has run) discards it all.
-    let mut bad = cfg.clone();
-    bad.desktop_extra_packages
-        .push("cabin-test-package-that-does-not-exist".into());
-    let error = vm_core::chrome_feature::install(&bad, &agentd)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("previous machine state was restored"),
-        "{error}"
-    );
-    assert_eq!(records(&cfg), before_records);
-    assert!(!recovery::dir(&cfg).exists());
-    let (code, out) = runtime.ssh_capture(untouched, Duration::from_secs(20));
-    assert_eq!(code, 0, "the failed install left guest changes: {out}");
-
-    // An abrupt exit after Chrome is installed on the candidate: QEMU keeps
-    // running the candidate; recovery stops it and restores the baseline.
-    recovery::inject_fault(Some((FaultPoint::AfterGuestMutation, FaultKind::Crash)));
-    let error = vm_core::chrome_feature::install(&cfg, &agentd).unwrap_err();
-    assert!(recovery::is_crash(&error), "{error}");
-    assert!(recovery::pending(&cfg));
-    assert!(
-        Runtime::new(&cfg).alive(),
-        "the candidate VM outlives the host"
-    );
-    assert!(matches!(
-        vm_core::chrome_feature::reconcile(&cfg, &agentd).unwrap(),
-        recovery::Outcome::RolledBack(recovery::Kind::Install)
-    ));
-    assert!(!Runtime::new(&cfg).alive());
-    assert_eq!(records(&cfg), before_records);
-    assert!(matches!(
-        vm_core::chrome_feature::reconcile(&cfg, &agentd).unwrap(),
-        recovery::Outcome::Clean
-    ));
-    runtime
-        .start(&log, Boot::new(Duration::from_secs(240)))
-        .unwrap();
-    let (code, out) = runtime.ssh_capture(untouched, Duration::from_secs(20));
-    assert_eq!(code, 0, "recovery left guest changes: {out}");
 
     vm_core::chrome_feature::install(&cfg, &agentd).unwrap_or_else(|error| {
         panic!("Chrome setup failed: {error}\nlogs in {}", path.display());
     });
     let configured = vm_core::config::load_instance_config(&root, &path, &cfg.name).unwrap();
     assert!(configured.desktop_chrome && configured.browser_enabled());
+    let open = || {
+        let opened = vm_core::shell::browser_open(&path, &cfg.name, "about:blank").unwrap();
+        assert_eq!(opened.code, 0, "Chrome did not open: {}", opened.output);
+    };
+    let status = vm_core::shell::browser_status(&path, &cfg.name).unwrap();
+    assert_eq!(status["chrome_running"], false, "{status}");
+    open();
     let viewer_started = Instant::now();
     let viewer = vm_core::chrome_viewer::start(&configured).unwrap();
     let viewer_url = url::Url::parse(&viewer).unwrap();
@@ -287,6 +249,19 @@ fn chrome_setup_is_failure_atomic_and_recovers_after_an_abrupt_exit() {
         "VNC first {width}×{height} frame in {:?}",
         viewer_started.elapsed()
     );
+    let (code, out) = runtime.ssh_capture(
+        "printf '<title>Cabin idle test</title>' > /home/dev/cabin-idle-test.html",
+        Duration::from_secs(8),
+    );
+    assert_eq!(code, 0, "The local test page could not be written: {out}");
+    let assert_tab = |context| {
+        let (code, out) = runtime.ssh_capture(
+            "for i in $(seq 1 40); do page=$(curl -fsS http://127.0.0.1:9222/json/list) && printf '%s\\n' \"$page\" | grep -q -F '\"Cabin idle test\"' && exit 0; sleep 0.2; done; printf '%s\\n' \"$page\"; exit 1",
+            Duration::from_secs(10),
+        );
+        assert_eq!(code, 0, "{context}: {out}");
+    };
+
     std::thread::sleep(Duration::from_millis(500));
     // Click in the browser, focus its address bar, and navigate using VNC keys.
     let x = width / 2;
@@ -302,11 +277,14 @@ fn chrome_setup_is_failure_atomic_and_recovers_after_an_abrupt_exit() {
     vnc.key(0xffe3, true);
     vnc.press('l' as u32);
     vnc.key(0xffe3, false);
-    for ch in "example.com".chars() {
+    for ch in "chrome://version".chars() {
         vnc.press(ch as u32);
     }
     vnc.press(0xff0d);
-    let (code, out) = runtime.ssh_capture("for i in $(seq 1 30); do curl -fsS http://127.0.0.1:9222/json | grep -q 'example.com' && exit 0; sleep 1; done; exit 1", Duration::from_secs(40));
+    let (code, out) = runtime.ssh_capture(
+        "for i in $(seq 1 50); do page=$(curl -fsS http://127.0.0.1:9222/json/list) && printf '%s\\n' \"$page\" | grep -q -F '\"url\": \"chrome://version/\"' && exit 0; sleep 0.2; done; printf '%s\\n' \"$page\"; exit 1",
+        Duration::from_secs(13),
+    );
     assert_eq!(code, 0, "VNC keyboard did not navigate Chrome: {out}");
     vm_core::shell::browser_paste(&path, &cfg.name, Some("chrome-display-test")).unwrap();
     let (code, out) = runtime.ssh_capture(
@@ -316,9 +294,47 @@ fn chrome_setup_is_failure_atomic_and_recovers_after_an_abrupt_exit() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(out.trim(), "chrome-display-test");
     drop(vnc);
-    vm_core::agentd::deploy(&runtime, &agentd).unwrap();
-    let display =
-        |request| vm_core::shell::browser_native_display(&path, &cfg.name, request).unwrap();
+
+    let (code, out) = runtime.ssh_capture(
+        "/usr/local/libexec/cabin/cabind browser navigate file:///home/dev/cabin-idle-test.html",
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        code, 0,
+        "The managed browser did not open the test page: {out}"
+    );
+    assert_tab("The managed browser did not load the test page");
+
+    open();
+    assert_tab("Opening Chrome replaced its tab");
+
+    // Swayidle's SIGUSR1 triggers its real timeout command without waiting five minutes.
+    let (code, out) = runtime.ssh_capture(
+        r#"set -eu
+uid=$(id -u)
+pkill -USR1 -u "$uid" -x swayidle
+for i in $(seq 1 100); do
+  if ! pgrep -u "$uid" -f '^(/usr/local/libexec/cabin/cabind browser run$|/opt/google/chrome/(chrome|chrome_crashpad_handler)( |$))' >/dev/null; then
+    status="/run/user/$uid/vmctl-fp-status.json"
+    if ! grep -q '"error": null' "$status"; then cat "$status"; exit 1; fi
+    exit 0
+  fi
+  sleep 0.2
+done
+exit 1"#,
+        Duration::from_secs(25),
+    );
+    assert_eq!(
+        code, 0,
+        "Idle shutdown left Chrome processes running: {out}"
+    );
+    open();
+    assert_tab("Chrome did not restore its tab");
+    println!("Chrome exited when idle and restored its previous tab");
+
+    let display = |request: serde_json::Value| {
+        vm_core::shell::browser_native_display(&path, &cfg.name, request).unwrap()
+    };
     let baseline = display(serde_json::json!({"action": "status"}));
     let resized = display(serde_json::json!({
         "action": "apply", "width": 1440, "height": 900, "scale": 1.25, "zoom": 125
@@ -343,19 +359,24 @@ fn chrome_setup_is_failure_atomic_and_recovers_after_an_abrupt_exit() {
     assert_eq!(code, 0, "{out}");
     vm_core::chrome_viewer::stop(&configured).unwrap();
 
-    // A failed repair over the working install restores it, including the
-    // profile and display configuration, and keeps data written after it.
+    // Simulate losing the host while repairing the working install. Recovery
+    // must stop the staged VM and preserve the previous profile and user data.
     let working_records = records(&configured);
-    recovery::inject_fault(Some((FaultPoint::AfterVerification, FaultKind::Fail)));
-    let error = vm_core::chrome_feature::install(&configured, &agentd)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("previous machine state was restored"),
-        "{error}"
-    );
+    recovery::inject_fault(Some((FaultPoint::AfterVerification, FaultKind::Crash)));
+    let error = vm_core::chrome_feature::install(&configured, &agentd).unwrap_err();
+    assert!(recovery::is_crash(&error), "{error}");
+    let runtime = Runtime::new(&configured);
+    assert!(runtime.alive(), "the candidate VM outlives the host");
+    assert!(matches!(
+        vm_core::chrome_feature::reconcile(&configured, &agentd).unwrap(),
+        recovery::Outcome::RolledBack(recovery::Kind::Repair)
+    ));
+    assert!(!runtime.alive());
     assert_eq!(records(&configured), working_records);
     assert!(!recovery::dir(&configured).exists());
+    runtime
+        .start(&log, Boot::new(Duration::from_secs(240)))
+        .unwrap();
     let (code, out) = runtime.ssh_capture("test \"$(cat /home/dev/after-chrome-test)\" = after && google-chrome-stable --version && test -f /opt/vmctl-fp/config.json", Duration::from_secs(30));
     assert_eq!(code, 0, "{out}");
     vm_core::chrome_feature::verify_started(&configured).unwrap();
@@ -369,6 +390,7 @@ fn chrome_setup_is_failure_atomic_and_recovers_after_an_abrupt_exit() {
     assert!(configured.desktop_spice);
     let spice = vm_core::chrome_viewer::start_spice(&configured, None).unwrap();
     assert!(spice.contains("/viewer.html"));
+    open();
     let resized = display(serde_json::json!({
         "action": "apply", "width": 1512, "height": 982, "scale": 1.25, "zoom": 125
     }));

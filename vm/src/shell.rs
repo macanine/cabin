@@ -150,7 +150,25 @@ pub fn browser_status(home: &Path, name: &str) -> Result<Value> {
 }
 
 fn wayland_prefix() -> String {
-    "uid=$(id -u)\nexport XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$uid}\"\nexport DISPLAY=\"${DISPLAY:-:0}\"\nif [ -z \"${WAYLAND_DISPLAY:-}\" ]; then\n  WAYLAND_DISPLAY=$(basename \"$(ls \"$XDG_RUNTIME_DIR\"/wayland-* 2>/dev/null | head -1)\" 2>/dev/null || true)\n  export WAYLAND_DISPLAY\nfi\nif [ -z \"${SWAYSOCK:-}\" ]; then\n  SWAYSOCK=$(ls \"$XDG_RUNTIME_DIR\"/sway-ipc.* 2>/dev/null | head -1)\n  export SWAYSOCK\nfi\n".to_string()
+    r#"uid=$(id -u)
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$uid}"
+export DISPLAY="${DISPLAY:-:0}"
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+  for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
+    [ -S "$socket" ] || continue
+    export WAYLAND_DISPLAY="${socket##*/}"
+    break
+  done
+fi
+if [ -z "${SWAYSOCK:-}" ]; then
+  for socket in "$XDG_RUNTIME_DIR"/sway-ipc.*; do
+    [ -S "$socket" ] || continue
+    export SWAYSOCK="$socket"
+    break
+  done
+fi
+"#
+    .to_owned()
 }
 
 /// Inspect or change the guest's native display, with guest-side rollback.
@@ -342,35 +360,37 @@ pub fn browser_open(home: &Path, name: &str, url: &str) -> Result<ShellResult> {
         format!(
             r#"set -eu
 {prefix}
-status_path="${{XDG_RUNTIME_DIR}}/vmctl-fp-status.json"
-chrome_count() {{ ps -u "$uid" -o args= | awk '$1 == "/opt/google/chrome/chrome" && $0 !~ / --type=/ {{ count++ }} END {{ print count + 0 }}'; }}
-controller_count() {{ pgrep -u "$uid" -f '^{helper} browser run$' 2>/dev/null | wc -l | tr -d ' '; }}
-if [ "$(controller_count)" -eq 0 ]; then
-  rm -f "$status_path"
-  nohup {helper} browser run </dev/null >"$XDG_RUNTIME_DIR/cabin-chrome-start.log" 2>&1 &
-fi
-i=0
-while [ "$i" -lt 60 ]; do
-  [ "$(chrome_count)" -eq 1 ] && break
-  sleep 0.5
-  i=$((i + 1))
+[ -n "${{WAYLAND_DISPLAY:-}}" ] || {{ echo 'The Sway desktop is not ready' >&2; exit 3; }}
+status_path="$XDG_RUNTIME_DIR/vmctl-fp-status.json"
+log_path="$XDG_RUNTIME_DIR/cabin-chrome-start.log"
+controller=$(pgrep -u "$uid" -f '^{helper} browser run$' || true)
+ready=false
+for attempt in 1 2 3; do
+  if [ -z "$controller" ]; then
+    rm -f "$status_path"
+    nohup {helper} browser run </dev/null >"$log_path" 2>&1 &
+    controller=$!
+  fi
+  early=false
+  for i in $(seq 1 220); do
+    if ! kill -0 "$controller" 2>/dev/null; then early=true; break; fi
+    if {helper} browser ready; then ready=true; break; fi
+    sleep 0.25
+  done
+  [ "$ready" = true ] || [ "$early" = true ] || break
+  [ "$ready" = true ] && break
+  [ "$attempt" -eq 3 ] || sleep 1
+  controller=
 done
-[ "$(chrome_count)" -eq 1 ] || {{ echo 'Chrome did not start or has duplicate main processes' >&2; exit 5; }}
-i=0
-while [ "$i" -lt 120 ]; do
-  if {helper} browser ready 2>/dev/null; then break; fi
-  sleep 0.25
-  i=$((i + 1))
-done
-{helper} browser ready 2>/dev/null || {{
-  echo 'Browser controller did not become ready' >&2
+if [ "$ready" != true ]; then
+  echo 'Chrome did not become ready' >&2
   [ ! -s "$status_path" ] || cat "$status_path" >&2
+  [ ! -s "$log_path" ] || tail -c 2048 "$log_path" >&2
   exit 6
-}}
-[ "$(controller_count)" -eq 1 ] || {{ echo 'Browser controller is not singular' >&2; exit 7; }}
+fi
 swaymsg -q '[app_id="(?i)^(google-chrome|chrome)(-stable)?$"] focus' >/dev/null 2>&1 || true
 swaymsg -q '[class="(?i)^google-chrome(-stable)?$"] focus' >/dev/null 2>&1 || true
-{helper} browser navigate {quoted_url}
+if [ {quoted_url} != about:blank ]; then {helper} browser navigate {quoted_url}; fi
 printf 'opened %s\n' {quoted_url}
 "#,
             prefix = wayland_prefix(),
@@ -402,6 +422,12 @@ stop_matching() {
   [ -z "$pids" ] || kill -"$2" $pids 2>/dev/null || true
 }
 stop_matching "$wrappers" KILL
+if pgrep -u "$uid" -f "$managed" >/dev/null && /usr/local/libexec/cabin/cabind browser close >/dev/null 2>&1; then
+  for i in $(seq 1 25); do
+    pgrep -u "$uid" -f "$managed" >/dev/null || break
+    sleep 0.2
+  done
+fi
 stop_matching "$managed" TERM
 for i in $(seq 1 50); do
   if ! pgrep -u "$uid" -f "$managed" >/dev/null; then
@@ -430,7 +456,7 @@ entry="exec $HOME/.config/sway/start-chrome.sh"
     let script = format!(
         "{script}if ! (\n{CHROME_STOP}\n); then exit 1; fi\ntmp=$(mktemp \"$config.cabin.XXXXXX\")\ntrap 'rm -f -- \"$tmp\"' EXIT\nawk -v entry=\"$entry\" '$0 != entry' \"$config\" >\"$tmp\"\nchmod --reference=\"$config\" \"$tmp\"\nmv -f -- \"$tmp\" \"$config\"\n"
     );
-    let (code, output) = runtime.ssh_capture(&script, Duration::from_secs(20));
+    let (code, output) = runtime.ssh_capture(&script, Duration::from_secs(25));
     if code != 0 {
         return message(format!(
             "Could not remove legacy Chrome autostart: {}",
@@ -448,7 +474,7 @@ pub fn browser_stop(home: &Path, name: &str) -> Result<ShellResult> {
     }
     let runtime = require_running(&cfg)?;
     let _lock = FileLock::acquire(&InstancePaths::new(cfg.instance_dir()).browser_lock())?;
-    let (code, output) = runtime.ssh_capture(CHROME_STOP, Duration::from_secs(20));
+    let (code, output) = runtime.ssh_capture(CHROME_STOP, Duration::from_secs(25));
     Ok(ShellResult {
         code,
         output: truncate_output(output),

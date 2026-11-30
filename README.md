@@ -181,8 +181,9 @@ finished instead. Recovery runs before the next start or machine operation, and 
 offers **Restore previous state** or **Finish setup** if it could not complete. Setup needs about
 4 GiB of free Mac disk space for the staged changes, in addition to the usual reserve. **Apps** launches each installed
 GUI app in its own Sway workspace. **Environment** sets Chrome's region and identity. Region
-changes apply live and identity changes restart a running Chrome. Select **Open Chrome** to
-start the browser. Quitting Chrome leaves it stopped. VNC over SSH is the default display.
+changes apply live and identity changes restart a running Chrome. Chrome quits after five
+minutes of guest desktop inactivity to release its memory. Select **Open Chrome** to reopen
+your tabs after an idle shutdown or a manual quit. VNC over SSH is the default display.
 Machines without the device profile can enable SPICE, which adds a virtual GPU on the next
 restart. Both viewers use the same desktop.
 

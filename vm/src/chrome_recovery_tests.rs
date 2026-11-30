@@ -49,6 +49,9 @@ impl Platform for Fake {
         Ok(())
     }
     fn image_info(&self, _: &Config, path: &Path) -> Result<ImageInfo> {
+        if self.alive {
+            return message("QEMU still holds the image lock");
+        }
         let text = fs::read_to_string(path)?;
         Ok(ImageInfo {
             virtual_size: 1000,
@@ -238,6 +241,7 @@ fn install(fake: &mut Fake, cfg: &Config) -> Result<Outcome> {
 fn a_verified_install_commits_the_disk_records_and_efi_vars() {
     let m = machine(false);
     let mut fake = Fake::new();
+    fake.alive = true;
     assert_eq!(
         install(&mut fake, &m.cfg).unwrap(),
         Outcome::Committed(Kind::Install)
